@@ -1050,6 +1050,7 @@ __global__ void moe_unpermute_mask_kernel_tme(
     float* __restrict__ out_topk_weights_ptr,
     const int num_tokens,
     const int num_experts,
+    const int num_ranks,
     const int hidden_size,
     const int num_topk,
     const int stride_input_token,
@@ -1068,27 +1069,53 @@ __global__ void moe_unpermute_mask_kernel_tme(
 
     extern __shared__ IdxDtype smem[];
 
-    __shared__ IdxDtype valid_experts[MAX_ACE_NUM_RANK_ROWS];
-    __shared__ int valid_expert_count;
+    __shared__ IdxDtype row_by_rank[MAX_ACE_NUM_RANK_ROWS];
+    __shared__ IdxDtype row_candidates[128];
 
     if(threadIdx.x < MAX_ACE_NUM_RANK_ROWS){
-        valid_experts[threadIdx.x] = -1;
-    }
-    if(threadIdx.x == 0){
-        valid_expert_count = 0;
+        row_by_rank[threadIdx.x] = -1;
     }
     __syncthreads_lm();
 
-    // All threads scan experts and load to shared memory
+    // Load row_id_map to shared memory in parallel.
     for (int expert_id = threadIdx.x; expert_id < num_experts; expert_id += blockDim.x){
         memcpy_global2shared(smem + expert_id, const_cast<IdxDtype*>(row_id_map_ptr + token_id * num_experts + expert_id), 1);
+    }
+    __syncthreads_lm();
 
-        if(smem[expert_id] != -1){
-            int pos = atomicAdd(&valid_expert_count, 1);
-            if(pos < MAX_ACE_NUM_RANK_ROWS){
-                valid_experts[pos] = smem[expert_id];
+    // ACE routing has at most one aggregate row per destination rank. Split
+    // the 128 threads into eight deterministic 16-thread rank groups. Each
+    // lane scans only its rank's experts, then the group leader selects the
+    // unique row in lane order. This preserves parallel discovery without
+    // putting contended atomics or a sort on every hidden block.
+    const int num_experts_per_rank = num_experts / num_ranks;
+    constexpr int threads_per_rank = 128 / MAX_ACE_NUM_RANK_ROWS;
+    const int rank_id = threadIdx.x / threads_per_rank;
+    const int rank_lane = threadIdx.x % threads_per_rank;
+    IdxDtype candidate = -1;
+    const int expert_begin = rank_id * num_experts_per_rank;
+    const int expert_end = expert_begin + num_experts_per_rank;
+    for (int expert_id = expert_begin + rank_lane;
+         expert_id < expert_end;
+         expert_id += threads_per_rank){
+        int row_id = smem[expert_id];
+        if(row_id != -1){
+            candidate = row_id;
+        }
+    }
+    row_candidates[threadIdx.x] = candidate;
+    __syncthreads_lm();
+
+    if(threadIdx.x < num_ranks){
+        IdxDtype rank_row = -1;
+        #pragma unroll
+        for(int lane = 0; lane < threads_per_rank; lane++){
+            IdxDtype lane_row = row_candidates[threadIdx.x * threads_per_rank + lane];
+            if(lane_row != -1){
+                rank_row = lane_row;
             }
         }
+        row_by_rank[threadIdx.x] = rank_row;
     }
     __syncthreads_lm();
 
@@ -1096,9 +1123,9 @@ __global__ void moe_unpermute_mask_kernel_tme(
     if (tidx_vlen < hidden_size) {
         #pragma unroll
         for(int i = 0; i < MAX_ACE_NUM_RANK_ROWS; i++){
-            if(valid_experts[i] != -1){
+            if(row_by_rank[i] != -1){
                 int src_offset =
-                    valid_experts[i] * stride_input_token + tidx_vlen * stride_input_hidden;
+                    row_by_rank[i] * stride_input_token + tidx_vlen * stride_input_hidden;
                 DtypeVec src_val_vec = (Dtype)(0.0f);
                 src_val_vec.load_from(in_ptr + src_offset);
 
@@ -1122,8 +1149,8 @@ __global__ void moe_unpermute_mask_kernel_tme(
             float weight_sum = 0.0f;
             #pragma unroll
             for(int i = 0; i < MAX_ACE_NUM_RANK_ROWS; i++){
-                if(valid_experts[i] != -1){
-                    int src_offset = valid_experts[i] * num_topk + threadIdx.x;
+                if(row_by_rank[i] != -1){
+                    int src_offset = row_by_rank[i] * num_topk + threadIdx.x;
                     weight_sum += topk_weights_ptr[src_offset];
                 }
             }
@@ -1370,10 +1397,12 @@ void moe_permute_fp8_unified_kernel_launch(
 void moe_unpermute_mask_kernel_launch(
     void* output, const void* input, const void* row_id_map,
     const void* topk_weights, void* out_topk_weights,
-    int num_tokens, int num_experts, int hidden_size, int num_topk,
+    int num_tokens, int num_experts, int num_ranks, int hidden_size, int num_topk,
     musaStream_t stream,
     int dtype) {
     if(num_tokens == 0) return;
+    EP_HOST_ASSERT(num_ranks > 0 and num_ranks <= static_cast<int>(MAX_ACE_NUM_RANK_ROWS));
+    EP_HOST_ASSERT(num_experts % num_ranks == 0);
     
     const int stride_input_token = hidden_size;
     const int stride_input_hidden = 1;
@@ -1404,6 +1433,7 @@ void moe_unpermute_mask_kernel_launch(
                 static_cast<float*>(out_topk_weights),
                 num_tokens,
                 num_experts,
+                num_ranks,
                 hidden_size,
                 num_topk,
                 stride_input_token,
@@ -1420,6 +1450,7 @@ void moe_unpermute_mask_kernel_launch(
                 nullptr,
                 num_tokens,
                 num_experts,
+                num_ranks,
                 hidden_size,
                 num_topk,
                 stride_input_token,
@@ -1447,6 +1478,7 @@ void moe_unpermute_mask_kernel_launch(
                 static_cast<float*>(out_topk_weights),
                 num_tokens,
                 num_experts,
+                num_ranks,
                 hidden_size,
                 num_topk,
                 stride_input_token,
@@ -1463,6 +1495,7 @@ void moe_unpermute_mask_kernel_launch(
                 nullptr,
                 num_tokens,
                 num_experts,
+                num_ranks,
                 hidden_size,
                 num_topk,
                 stride_input_token,
@@ -1490,6 +1523,7 @@ void moe_unpermute_mask_kernel_launch(
                 static_cast<float*>(out_topk_weights),
                 num_tokens,
                 num_experts,
+                num_ranks,
                 hidden_size,
                 num_topk,
                 stride_input_token,
@@ -1506,6 +1540,7 @@ void moe_unpermute_mask_kernel_launch(
                 nullptr,
                 num_tokens,
                 num_experts,
+                num_ranks,
                 hidden_size,
                 num_topk,
                 stride_input_token,
@@ -1533,6 +1568,7 @@ void moe_unpermute_mask_kernel_launch(
                 static_cast<float*>(out_topk_weights),
                 num_tokens,
                 num_experts,
+                num_ranks,
                 hidden_size,
                 num_topk,
                 stride_input_token,
@@ -1549,6 +1585,7 @@ void moe_unpermute_mask_kernel_launch(
                 nullptr,
                 num_tokens,
                 num_experts,
+                num_ranks,
                 hidden_size,
                 num_topk,
                 stride_input_token,

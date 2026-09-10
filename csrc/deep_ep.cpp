@@ -840,7 +840,7 @@ Buffer::intranode_ace_combine(const torch::Tensor& input_x,
         output.data_ptr(), recv_x.data_ptr(), row_id_map_non_trans.data_ptr(),
         combined_topk_weights.has_value() ? combined_topk_weights->data_ptr() : nullptr,
         unpermuted_topk_weights.has_value() ? unpermuted_topk_weights->data_ptr() : nullptr,
-        num_tokens, num_experts, hidden, num_topk,
+        num_tokens, num_experts, num_ranks, hidden, num_topk,
         comm_stream, static_cast<int>(x.scalar_type()));
 
     // Synchronize before returning to Python layer (which uses compute_stream by default)
