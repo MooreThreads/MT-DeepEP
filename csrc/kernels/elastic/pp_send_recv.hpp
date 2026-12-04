@@ -11,7 +11,6 @@
 #include "../../jit/launch_runtime.hpp"
 
 namespace deep_ep::elastic {
-
 class PPSendRuntime final : public jit::LaunchRuntime<PPSendRuntime> {
 public:
     struct Args {
@@ -72,7 +71,6 @@ static void launch_pp_send(const jit::NoRefPtr& nccl_dev_comm,
                            const int64_t& num_timeout_cycles,
                            const int& num_smem_bytes,
                            const at::cuda::CUDAStream& stream) {
-    // Generate, build and launch
     const PPSendRuntime::Args args = {
         .num_ranks = num_ranks,
         .num_smem_bytes = num_smem_bytes,
@@ -87,7 +85,7 @@ static void launch_pp_send(const jit::NoRefPtr& nccl_dev_comm,
         .dst_rank_idx = dst_rank_idx,
         .num_max_tensor_bytes = num_max_tensor_bytes,
         .num_max_inflight_tensors = num_max_inflight_tensors,
-        .launch_args = jit::LaunchArgs(num_sms, 32, num_smem_bytes, 1, true)
+        .launch_args = jit::LaunchArgs(num_sms, 32, 0, 1, true)
     };
     const auto code = PPSendRuntime::generate(args);
     const auto runtime = jit::compiler->build("pp_send", code);
@@ -157,7 +155,6 @@ static void launch_pp_recv(const jit::NoRefPtr& nccl_dev_comm,
                            const int64_t& num_timeout_cycles,
                            const int& num_smem_bytes,
                            const at::cuda::CUDAStream& stream) {
-    // Generate, build and launch
     const PPRecvRuntime::Args args = {
         .num_ranks = num_ranks,
         .num_smem_bytes = num_smem_bytes,
@@ -172,7 +169,7 @@ static void launch_pp_recv(const jit::NoRefPtr& nccl_dev_comm,
         .src_rank_idx = src_rank_idx,
         .num_max_tensor_bytes = num_max_tensor_bytes,
         .num_max_inflight_tensors = num_max_inflight_tensors,
-        .launch_args = jit::LaunchArgs(num_sms, 32, num_smem_bytes, 1, true)
+        .launch_args = jit::LaunchArgs(num_sms, 32, 0, 1, true)
     };
     const auto code = PPRecvRuntime::generate(args);
     const auto runtime = jit::compiler->build("pp_recv", code);

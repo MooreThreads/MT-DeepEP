@@ -4,9 +4,10 @@ import os
 import random
 import re
 import subprocess
-import torch
+import torch, torch_musa
 import torch.distributed as dist
 from typing import Tuple
+from packaging import version
 
 # noinspection PyUnresolvedReferences
 import deep_ep._C as _C
@@ -96,21 +97,22 @@ def init_dist(local_rank: int, num_local_ranks: int, seed: int = 0) -> Tuple[int
 
     sig = inspect.signature(dist.init_process_group)
     params = {
-        'backend': 'nccl',
+        'backend': 'mccl',
         'init_method': f'tcp://{ip}:{port}',
         'world_size': num_nodes * num_local_ranks,
         'rank': node_rank * num_local_ranks + local_rank,
     }
     if 'device_id' in sig.parameters:
         # noinspection PyTypeChecker
-        params['device_id'] = torch.device(f'cuda:{local_rank}')
+        if version.parse(torch.__version__) >= version.parse("2.7.0"):
+            params['device_id'] = torch.device(f'musa:{local_rank}')
     dist.init_process_group(**params)
     torch.set_default_dtype(torch.bfloat16)
-    torch.set_default_device('cuda')
-    torch.cuda.set_device(local_rank)
+    torch.set_default_device('musa')
+    torch.musa.set_device(local_rank)
 
     init_seed(seed)
-    return dist.get_rank(), dist.get_world_size(), dist.new_group(list(range(num_local_ranks * num_nodes)))
+    return dist.get_rank(), dist.get_world_size(), dist.new_group(list(range(num_local_ranks * num_nodes)),backend="mccl")
 
 
 def get_physical_domain_size(group: dist.ProcessGroup) -> Tuple[int, int]:
@@ -152,7 +154,7 @@ def check_nvlink_connections(group: dist.ProcessGroup) -> None:
     # Check NVLink connection
     # NOTES: some A100 PCIE GPUs only have pairwise NVLink connection, so that we can only use EP2
     # TODO: check all cases, all local-node GPUs in the group should be connected via NVLink
-    if 'PCIE' in torch.cuda.get_device_name():
+    if 'PCIE' in torch.musa.get_device_name():
         assert group.size() <= 2, 'PCIe GPUs only have pairwise NVLink connections'
 
         # noinspection PyUnresolvedReferences
@@ -161,7 +163,7 @@ def check_nvlink_connections(group: dist.ProcessGroup) -> None:
 
         # noinspection PyTypeChecker
         devices = os.environ.get('CUDA_VISIBLE_DEVICES', '0,1,2,3,4,5,6,7').strip(',').split(',')
-        physical_device_idx = int(devices[torch.cuda.current_device()])
+        physical_device_idx = int(devices[torch.musa.current_device()])
         physical_device_indices = [0, ] * group.size()
         dist.all_gather_object(physical_device_indices, physical_device_idx, group)
 
@@ -200,6 +202,7 @@ def get_nvlink_gbs(factor: float = 0.9) -> float:
     Returns:
         gbs: the total NVLink bandwidth in GB/s (0 if detection fails).
     """
+    return 40
     # noinspection PyBroadException
     try:
         result = subprocess.run(['nvidia-smi', 'nvlink', '-s'],
@@ -253,6 +256,7 @@ def get_rdma_gbs(nic_name: str = _DEFAULT_NIC_NAME) -> float:
     Returns:
         gbs: the RDMA bandwidth in GB/s (0 if detection fails).
     """
+    return 40
     # noinspection PyBroadException
     try:
         result = subprocess.run(['ibstat'], capture_output=True, text=True, check=True)

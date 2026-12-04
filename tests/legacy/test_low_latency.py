@@ -1,6 +1,6 @@
 import argparse
 import random
-import torch
+import torch,torch_musa
 import torch.distributed as dist
 from functools import partial
 from typing import Literal, Set
@@ -36,6 +36,76 @@ def query_mask_buffer_and_check(api: Literal["dispatch", "combine", "clean"], bu
     assert set(mask_status.nonzero().squeeze(-1).tolist()) == expected_masked_ranks
 
 
+def print_performance_stats(perf_data: torch.Tensor, title: str):
+    """
+    打印性能统计信息
+    
+    Args:
+        perf_data: 形状为 [num_ranks, 8] 的性能数据tensor
+                   列顺序: [dispatch_bw, dispatch_e2e, dispatch_send, dispatch_recv,
+                           combine_bw, combine_e2e, combine_send, combine_recv]
+        title: 打印的标题字符串
+    """
+    dispatch_bw   = perf_data[:, 0]
+    dispatch_e2e  = perf_data[:, 1]
+    dispatch_send = perf_data[:, 2]
+    dispatch_recv = perf_data[:, 3]
+    combine_bw    = perf_data[:, 4]
+    combine_e2e   = perf_data[:, 5]
+    combine_send  = perf_data[:, 6]
+    combine_recv  = perf_data[:, 7]
+    # calc avg/min/max（us）
+    stats = {
+        "dispatch_bw": (
+            dispatch_bw.mean().item(),
+            dispatch_bw.min().item(),
+            dispatch_bw.max().item()
+        ),
+        "dispatch_e2e": (
+            dispatch_e2e.mean().item() * 1e6,
+            dispatch_e2e.min().item() * 1e6,
+            dispatch_e2e.max().item() * 1e6
+        ),
+        "dispatch_send": (
+            dispatch_send.mean().item() * 1e6,
+            dispatch_send.min().item() * 1e6,
+            dispatch_send.max().item() * 1e6
+        ),
+        "dispatch_recv": (
+            dispatch_recv.mean().item() * 1e6,
+            dispatch_recv.min().item() * 1e6,
+            dispatch_recv.max().item() * 1e6
+        ),
+        "combine_bw": (
+            combine_bw.mean().item(),
+            combine_bw.min().item(),
+            combine_bw.max().item()
+        ),
+        "combine_e2e": (
+            combine_e2e.mean().item() * 1e6,
+            combine_e2e.min().item() * 1e6,
+            combine_e2e.max().item() * 1e6
+        ),
+        "combine_send": (
+            combine_send.mean().item() * 1e6,
+            combine_send.min().item() * 1e6,
+            combine_send.max().item() * 1e6
+        ),
+        "combine_recv": (
+            combine_recv.mean().item() * 1e6,
+            combine_recv.min().item() * 1e6,
+            combine_recv.max().item() * 1e6
+        )
+    }
+    # show info
+    print("\n" + "="*60)
+    print(title)
+    print("="*60)
+    for name, (avg, min_val, max_val) in stats.items():
+        unit = "GB/s" if "bw" in name else "us  "
+        print(f"{name:>15}  avg: {avg:>8.2f} {unit},  min: {min_val:>8.2f} {unit},  max: {max_val:>8.2f} {unit}")
+
+
 def test_main(num_tokens: int,
               hidden: int,
               num_experts: int,
@@ -57,30 +127,30 @@ def test_main(num_tokens: int,
     rank_offset = 128
     assert num_ranks - rank_offset < 257, 'Too many ranks (exceeding test precision limit)'
 
-    x = torch.ones((num_tokens, hidden), dtype=torch.bfloat16, device='cuda') * (rank - rank_offset)
-    x[:, -128:] = torch.arange(num_tokens, device='cuda').to(torch.bfloat16).view(-1, 1)
+    x = torch.ones((num_tokens, hidden), dtype=torch.bfloat16, device='musa') * (rank - rank_offset)
+    x[:, -128:] = torch.arange(num_tokens, device='musa').to(torch.bfloat16).view(-1, 1)
     x_list = [x]
     for _ in range(4 if use_logfmt else 0):
         # NOTES: make more LogFMT casts and also with some BF16
-        x_list.append(torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device='cuda') * 0.5 * random.random())
+        x_list.append(torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device='musa') * 0.5 * random.random())
     # NOTES: the last one is for performance testing
     # Most of the values in the perf case is lower than the threshold, casting most channels
-    x_list.append(torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device='cuda') * 0.1)
+    x_list.append(torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device='musa') * 0.1)
 
-    scores = torch.randn((num_tokens, num_experts), dtype=torch.float32, device='cuda').abs() + 1
+    scores = torch.randn((num_tokens, num_experts), dtype=torch.float32, device='musa').abs() + 1
     topk_idx = torch.topk(scores, num_topk, dim=-1, largest=True, sorted=True)[1]
     topk_idx = topk_idx.to(deep_ep.topk_idx_t)
-    topk_weights = torch.randn((num_tokens, num_topk), dtype=torch.float32, device='cuda').abs()
+    topk_weights = torch.randn((num_tokens, num_topk), dtype=torch.float32, device='musa').abs()
 
     # Randomly mask some positions
     for _ in range(10):
         topk_idx[random.randint(0, num_tokens - 1), random.randint(0, num_topk - 1)] = -1
 
-    all_topk_idx = torch.empty((num_ranks, num_tokens, num_topk), dtype=topk_idx.dtype, device='cuda')
+    all_topk_idx = torch.empty((num_ranks, num_tokens, num_topk), dtype=topk_idx.dtype, device='musa')
     dist.all_gather_into_tensor(all_topk_idx, topk_idx, group=group)
 
     # For failure simulation and shrink testing
-    mask_status = torch.zeros((num_ranks, ), dtype=torch.int, device='cuda')
+    mask_status = torch.zeros((num_ranks, ), dtype=torch.int, device='musa')
     expected_masked_ranks = set()
 
     # Check dispatch correctness
@@ -91,11 +161,13 @@ def test_main(num_tokens: int,
             for dispatch_use_fp8 in (False, True):
                 for round_scale in (False, True) if dispatch_use_fp8 else (False, ):
                     for use_ue8m0 in (False, True) if round_scale else (False, ):
+                        if rank == 0:
+                            print(f'[testing] Running with return_recv_hook={return_recv_hook}, dispatch_use_fp8={dispatch_use_fp8}, round_scale={round_scale}, use_ue8m0={use_ue8m0} ...', flush=True, end='')
                         if shrink_test and simulate_failure_and_skip(rank, "dispatch", expected_masked_ranks):
                             break
                         num_times += 1
                         for _ in range((num_times % 2) + 1):
-                            cumulative_local_expert_recv_stats = torch.zeros((num_local_experts, ), dtype=torch.int, device='cuda')
+                            cumulative_local_expert_recv_stats = torch.zeros((num_local_experts, ), dtype=torch.int, device='musa')
                             packed_recv_x, packed_recv_count, handle, event, hook = \
                                 buffer.low_latency_dispatch(current_x, topk_idx, num_tokens, num_experts,
                                                             use_fp8=dispatch_use_fp8, round_scale=round_scale, use_ue8m0=use_ue8m0,
@@ -154,7 +226,7 @@ def test_main(num_tokens: int,
                         for zero_copy in (False, ) if use_logfmt else (False, True):
                             if zero_copy:
                                 buffer.get_next_low_latency_combine_buffer(handle)[:, :, :] = simulated_gemm_x
-                            out = torch.empty((num_tokens, hidden), dtype=torch.bfloat16, device='cuda')
+                            out = torch.empty((num_tokens, hidden), dtype=torch.bfloat16, device='musa')
                             combined_x, event, hook = buffer.low_latency_combine(simulated_gemm_x,
                                                                                  topk_idx,
                                                                                  topk_weights,
@@ -169,10 +241,10 @@ def test_main(num_tokens: int,
                                 query_mask_buffer_and_check("combine", buffer, mask_status, expected_masked_ranks)
                             if do_check:
                                 if shrink_test:
-                                    owner_by_expert = (torch.arange(num_experts, device='cuda') // num_local_experts)
+                                    owner_by_expert = (torch.arange(num_experts, device='musa') // num_local_experts)
                                     fail_owner_mask = (mask_status == 1).index_select(0, owner_by_expert)
                                     valid_topk_idx = topk_idx >= 0
-                                    failed_topk_idx = torch.zeros_like(topk_idx, device='cuda', dtype=torch.bool)
+                                    failed_topk_idx = torch.zeros_like(topk_idx, device='musa', dtype=torch.bool)
                                     failed_topk_idx[valid_topk_idx] = fail_owner_mask.index_select(0, topk_idx[valid_topk_idx])
                                     topk_idx[failed_topk_idx] = -1
                                 diff = calc_diff(current_x * topk_weights.masked_fill(topk_idx == -1, 0).sum(dim=1).view(-1, 1), combined_x)
@@ -188,6 +260,8 @@ def test_main(num_tokens: int,
 
                             buffer.clean_low_latency_buffer(num_tokens, hidden, num_experts)
                             query_mask_buffer_and_check("clean", buffer, mask_status, expected_masked_ranks)
+                        if rank == 0:
+                            print('passed')
 
     if shrink_test:
         return
@@ -230,9 +304,16 @@ def test_main(num_tokens: int,
         f'avg_t={avg_t * 1e6:.2f} us, min_t={min_t * 1e6:.2f} us, max_t={max_t * 1e6:.2f} us',
         flush=True)
 
+    # show avg/min/max gathered from all processes in hook mode
+    show_avg_gather_val = True
+    e2e_dispatch_info = None
+    e2e_combine_info = None
+    true_dispatch_t = None
+    true_combine_t = None
+
     # Separate profiling
     for return_recv_hook in (False, True):
-        group.barrier()
+        dist.barrier()
         dispatch_t, combine_t = bench_kineto(partial(test_func, return_recv_hook=return_recv_hook),
                                              kernel_names=('dispatch', 'combine'),
                                              barrier_comm_profiling=True,
@@ -243,11 +324,35 @@ def test_main(num_tokens: int,
                 f'[rank {rank}] Dispatch bandwidth: {num_dispatch_comm_bytes / 1e9 / dispatch_t:.2f} GB/s, avg_t={dispatch_t * 1e6:.2f} us | '
                 f'Combine bandwidth: {num_combine_comm_bytes / 1e9 / combine_t:.2f} GB/s, avg_t={combine_t * 1e6:.2f} us',
                 flush=True)
+            if show_avg_gather_val:
+                e2e_dispatch_info = [num_dispatch_comm_bytes / 1e9 / dispatch_t, dispatch_t]  # (bw, time)
+                e2e_combine_info  = [num_combine_comm_bytes  / 1e9 / combine_t,  combine_t]   # (bw, time)
         else:
             print(
                 f'[rank {rank}] Dispatch send/recv time: {dispatch_t[0] * 1e6:.2f} + {dispatch_t[1] * 1e6:.2f} us | '
                 f'Combine send/recv time: {combine_t[0] * 1e6:.2f} + {combine_t[1] * 1e6:.2f} us',
                 flush=True)
+            if show_avg_gather_val:
+                true_dispatch_t = dispatch_t  # (send_time, recv_time)
+                true_combine_t = combine_t    # (send_time, recv_time)
+    
+    # gather all processes dispatch/combine time
+    if show_avg_gather_val:
+        local_tensor = torch.tensor(
+            [e2e_dispatch_info[0], e2e_dispatch_info[1], true_dispatch_t[0], true_dispatch_t[1], 
+             e2e_combine_info[0], e2e_combine_info[1], true_combine_t[0], true_combine_t[1]],
+            dtype=torch.float32,
+            device='musa'
+        )
+        # main process tensor（shape: [num_ranks, 8]）
+        if rank == 0:
+            all_process_data = torch.empty((num_ranks, 8), dtype=torch.float32, device='musa')
+        else:
+            all_process_data = None
+        # gather all process data
+        dist.gather(local_tensor, gather_list=[all_process_data[i] for i in range(num_ranks)] if rank == 0 else None, dst=0)
+        if rank == 0:
+            print_performance_stats(all_process_data, f">>> Profiling Info: Ranks {num_ranks}")
     return hash_value
 
 
@@ -308,7 +413,7 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
 
     # Destroy the buffer runtime and communication group
     buffer.destroy()
-    dist.barrier()
+    # dist.barrier()
     dist.destroy_process_group()
 
 

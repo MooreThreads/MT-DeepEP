@@ -1,6 +1,7 @@
 # NOTES: this CMake is only for debugging; for setup, please use Torch extension
 cmake_minimum_required(VERSION 3.10)
-project(deep_ep LANGUAGES CUDA CXX)
+project(deep_ep LANGUAGES CXX)
+include(MusaPatch.cmake)
 set(CMAKE_VERBOSE_MAKEFILE ON)
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O3 -fPIC")
@@ -18,7 +19,7 @@ set(USE_SYSTEM_NVTX on)
 set(CUDA_ARCH_LIST "9.0" CACHE STRING "List of CUDA architectures to compile")
 set(TORCH_CUDA_ARCH_LIST "${CUDA_ARCH_LIST}")
 
-find_package(CUDAToolkit REQUIRED)
+# find_package(CUDAToolkit REQUIRED)
 find_package(pybind11 REQUIRED)
 find_package(Torch REQUIRED)
 
@@ -46,7 +47,7 @@ add_subdirectory(csrc)
 
 # Link CPP and CUDA together
 pybind11_add_module(_C csrc/python_api.cpp)
-target_link_libraries(_C PRIVATE nccl ${RUNTIME_CUDA_LIBRARIES} ${LEGACY_CUDA_LIBRARIES} ${TORCH_LIBRARIES} torch_python)
+target_link_libraries(_C PRIVATE ${RUNTIME_CUDA_LIBRARIES} ${LEGACY_CUDA_LIBRARIES} ${TORCH_LIBRARIES} torch_python ${TorchMusa_LIBRARIES})
 
 # Enable kernel code indexing with CMake-based IDEs
-cuda_add_library(deep_ep_indexing_cuda STATIC csrc/indexing/main.cu)
+# cuda_add_library(deep_ep_indexing_cuda STATIC csrc/indexing/main.cu)

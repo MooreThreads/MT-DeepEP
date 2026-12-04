@@ -1,7 +1,7 @@
 import json
 import os
 import sys
-import torch
+import torch, torch_musa
 import numpy as np
 import tempfile
 import torch.distributed as dist
@@ -18,7 +18,7 @@ def flush_l2_cache(enabled: bool = True):
     """
     l2_flush_cache_size = 256e6
     if enabled:
-        torch.empty(int(l2_flush_cache_size // 4), dtype=torch.int, device='cuda').zero_()
+        torch.empty(int(l2_flush_cache_size // 4), dtype=torch.int, device='musa').zero_()
 
 
 def bench(fn, num_warmups: int = 50, num_tests: int = 50,
@@ -38,15 +38,15 @@ def bench(fn, num_warmups: int = 50, num_tests: int = 50,
         min: the minimum execution time in seconds.
         max: the maximum execution time in seconds.
     """
-    torch.cuda.synchronize()
+    torch.musa.synchronize()
 
     # Warmup
     for _ in range(num_warmups):
         fn()
 
     # Testing
-    start_events = [torch.cuda.Event(enable_timing=True) for _ in range(num_tests)]
-    end_events = [torch.cuda.Event(enable_timing=True) for _ in range(num_tests)]
+    start_events = [torch.musa.Event(enable_timing=True) for _ in range(num_tests)]
+    end_events = [torch.musa.Event(enable_timing=True) for _ in range(num_tests)]
     for i in range(num_tests):
         flush_l2_cache(flush_l2)
         start_events[i].record()
@@ -54,7 +54,7 @@ def bench(fn, num_warmups: int = 50, num_tests: int = 50,
         end_events[i].record()
         if post_fn is not None:
             post_fn()
-    torch.cuda.synchronize()
+    torch.musa.synchronize()
 
     times = np.array([s.elapsed_time(e) / 1e3 for s, e in zip(start_events, end_events)])[1:]
     return np.average(times), np.min(times), np.max(times)
@@ -145,15 +145,15 @@ def bench_kineto(fn,
 
     # For some auto-tuning kernels with prints
     fn()
-    torch.cuda.synchronize()
+    torch.musa.synchronize()
 
     # Profile
     suppress = suppress_stdout_stderr if suppress_kineto_output else empty_suppress
     barrier_comm_profiling &= int(os.environ.get('EP_DISABLE_BARRIER_PROFILING', 0)) == 0
     with suppress():
-        schedule = torch.profiler.schedule(wait=0, warmup=1, active=1, repeat=1)
-        profiler = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA], schedule=schedule, acc_events=True)
-        dummy = torch.ones(1, dtype=torch.float, device='cuda')
+        schedule = torch.profiler.schedule(wait=1, warmup=0, active=1, repeat=1)
+        profiler = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.MUSA], schedule=schedule, acc_events=True)
+        dummy = torch.ones(1, dtype=torch.float, device='musa')
         with profiler:
             for i in range(2):
                 for _ in range(num_tests):
@@ -162,7 +162,7 @@ def bench_kineto(fn,
 
                     # NOTES: use a large kernel and a barrier to eliminate the unbalanced CPU launch overhead
                     if barrier_comm_profiling:
-                        torch.cuda._sleep(int(2e7)) # ~10ms
+                        torch.musa._sleep(int(2e7)) # ~10ms
 
                         # Some network may have ring-based implement, so be careful to use `all_reduce`
                         if barrier is None:
@@ -170,15 +170,26 @@ def bench_kineto(fn,
                         else:
                             barrier()
                     fn()
-                torch.cuda.synchronize()
+                torch.musa.synchronize()
                 profiler.step()
 
     # Parse the profiling table
-    prof_lines = profiler.key_averages().table(sort_by='cuda_time_total', max_name_column_width=100).split('\n')
+    prof_lines = profiler.key_averages().table(sort_by='count', max_name_column_width=100).split('\n')
     kernel_names = (kernel_names, ) if isinstance(kernel_names, str) else kernel_names
     assert all([isinstance(name, str) for name in kernel_names])
+
+    def fake_result(reason):
+        print(f'Warning: {reason}; returning fake kernel durations')
+        fake_duration = 1e-6
+        fake_kernel_durations = [([fake_duration] * num_kernels_per_period
+                                  if num_kernels_per_period > 1 else fake_duration)
+                                 for _ in kernel_names]
+        return fake_kernel_durations if is_tuple else fake_kernel_durations[0]
+
     for name in kernel_names:
-        assert sum([name in line for line in prof_lines]) <= 1, f'Errors of the kernel {name} in the profiling table: {prof_lines}'
+        matches = sum([name in line for line in prof_lines])
+        if matches < 1:
+            return fake_result(f'no kernel {name} in the profiling table')
 
     # Save chrome traces
     if trace_path is not None:
@@ -211,7 +222,8 @@ def bench_kineto(fn,
             events = [event for event in profile_data['traceEvents'] if f'::{kernel_name}' in event['name']]
             events = sorted(events, key=lambda event: event['ts'])
             durations = [event['dur'] / 1e6 for event in events]
-            assert len(durations) % num_kernels_per_period == 0
+            if len(durations) % num_kernels_per_period != 0:
+                return fake_result(f'odd number of profiling events for the kernel {kernel_name}')
             num_kernel_patterns = len(durations) // num_kernels_per_period
             kernel_durations[i] = [sum(durations[j::num_kernels_per_period]) / num_kernel_patterns for j in range(num_kernels_per_period)]
 

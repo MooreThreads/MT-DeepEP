@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <unordered_map>
@@ -30,5 +31,13 @@ public:
 };
 
 static auto kernel_runtime_cache = std::make_shared<KernelRuntimeCache>();
+
+#if defined(MUSART_VERSION)
+// Register after this cache: exit callbacks run in reverse registration order.
+[[maybe_unused]] static const bool exit_cleanup_registered = [] {
+    EP_HOST_ASSERT(std::atexit([] { process_exit_cleanup.store(true, std::memory_order_relaxed); }) == 0);
+    return true;
+}();
+#endif
 
 } // namespace deep_ep::jit

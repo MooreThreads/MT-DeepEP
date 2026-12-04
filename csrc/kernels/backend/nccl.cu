@@ -62,6 +62,7 @@ std::tuple<int, int> get_logical_domain_size(const int64_t& nccl_comm, const boo
 NCCLSymmetricMemoryContext::NCCLSymmetricMemoryContext(const int64_t& nccl_comm, const symmetric::cpu_comm_t& cpu_comm,
                                                        const int& num_ranks, const int& rank_idx,
                                                        const int64_t& num_bytes, const int64_t& num_cpu_bytes,
+                                                       const int64_t& num_workspace_bytes,
                                                        const bool& allow_hybrid_mode,
                                                        const int& sl_idx, const int& num_allocated_qps):
     rank_idx(rank_idx), num_ranks(num_ranks), num_allocated_qps(num_allocated_qps) {
@@ -83,6 +84,7 @@ NCCLSymmetricMemoryContext::NCCLSymmetricMemoryContext(const int64_t& nccl_comm,
     ncclCommProperties props = NCCL_COMM_PROPERTIES_INITIALIZER;
     NCCL_CHECK(ncclCommQueryProperties(comm, &props));
     ncclDevCommRequirements_t reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
+    engram_only = USE_MUSA && num_cpu_bytes > 0;
     if (num_ranks > 1 and get_env("EP_DISABLE_GIN", 0) == 0) {
         EP_HOST_ASSERT(
             (allow_hybrid_mode ? props.railedGinType : props.ginType) != NCCL_GIN_TYPE_NONE and
@@ -96,8 +98,16 @@ NCCLSymmetricMemoryContext::NCCLSymmetricMemoryContext(const int64_t& nccl_comm,
         // Customized RDMA barrier needs extra signals
         reqs.ginSignalCount = num_ranks + 2 * 2;
         reqs.ginConnectionType = allow_hybrid_mode ? NCCL_GIN_CONNECTION_RAIL: NCCL_GIN_CONNECTION_FULL;
+#if USE_MUSA
+        // Engram uses a fresh communicator, but hybrid Engram still needs
+        // the communicator's rail GIN topology.  Force-enable is only needed
+        // for the non-hybrid/full-GIN path; MCCL otherwise upgrades this
+        // request to FULL and rejects a rail-only communicator.
+        if (engram_only and not allow_hybrid_mode)
+            reqs.ginForceEnable = true;
+#endif
     }
-#if NCCL_VERSION_CODE >= NCCL_VERSION(2, 31, 0)
+#if 0 // NCCL_VERSION_CODE >= NCCL_VERSION(2, 31, 0)
     reqs.useRuntimeVersion = true;
     dev_comm.ptr = malloc(props.devCommRuntimeVersionSize);
 #else
@@ -106,6 +116,17 @@ NCCLSymmetricMemoryContext::NCCLSymmetricMemoryContext(const int64_t& nccl_comm,
 #endif
     EP_HOST_ASSERT(dev_comm.ptr != nullptr);
     NCCL_CHECK(ncclDevCommCreate(comm, &reqs, static_cast<ncclDevComm_t*>(dev_comm.ptr)));
+
+    // ginContextCount is a request hint. Always use the actual count returned
+    // by NCCL/MCCL so kernel grids never address contexts that were not created.
+    this->num_allocated_qps = static_cast<int>(
+        static_cast<ncclDevComm_t*>(dev_comm.ptr)->ginContextCount);
+    if (get_env<int>("EP_BUFFER_DEBUG", 0)) {
+        printf("[EP_DEBUG] rank=%d after_dev_comm_create engram_only=%d requested_qps=%d actual_qps=%d\\n",
+               rank_idx, static_cast<int>(engram_only), num_allocated_qps,
+               this->num_allocated_qps);
+        fflush(stdout);
+    }
 
     // Now we know the NVLink domain size
     ncclTeam_t lsaTeam = ncclTeamLsa(comm);
@@ -126,10 +147,20 @@ NCCLSymmetricMemoryContext::NCCLSymmetricMemoryContext(const int64_t& nccl_comm,
 
     // Create symmetric memory
     // num_bytes = GPU + CPU, derive GPU portion
-    this->symmetric_memory = symmetric::alloc(
-        num_bytes - num_cpu_bytes, num_cpu_bytes,
-        allow_hybrid_mode, num_scaleup_ranks, scaleout_rank_idx,
-        cpu_comm);
+    // double window mode deliberately separates the
+    // LSA-capable GPU workspace from the GIN-only mixed data allocation.
+    if (engram_only) {
+        this->workspace_symmetric_memory = symmetric::alloc(num_workspace_bytes, 0);
+        this->symmetric_memory = symmetric::alloc(
+            num_bytes - num_workspace_bytes - num_cpu_bytes, num_cpu_bytes,
+            allow_hybrid_mode, num_scaleup_ranks, scaleout_rank_idx,
+            cpu_comm);
+    } else {
+        this->symmetric_memory = symmetric::alloc(
+            num_bytes - num_cpu_bytes, num_cpu_bytes,
+            allow_hybrid_mode, num_scaleup_ranks, scaleout_rank_idx,
+            cpu_comm);
+    }
 
     // Create window
     // NOTES: `ncclCommWindowRegister` is collective: it internally calls bootstrapBarrier
@@ -137,8 +168,22 @@ NCCLSymmetricMemoryContext::NCCLSymmetricMemoryContext(const int64_t& nccl_comm,
     raw_window_ptr = this->symmetric_memory->ptr;
     this->num_gpu_bytes = this->symmetric_memory->num_gpu_bytes;
     this->num_cpu_bytes = this->symmetric_memory->num_cpu_bytes;
-    NCCL_CHECK(ncclCommWindowRegister(comm, raw_window_ptr, this->symmetric_memory->num_bytes, &window, NCCL_WIN_STRICT_ORDERING));
-    NCCL_CHECK(ncclGetLsaDevicePointer(window, 0, nvl_rank_idx, &mapped_window_ptr));
+    if (engram_only) {
+        data_window_ptr = this->symmetric_memory->ptr;
+        host_storage_ptr = this->symmetric_memory->cpu_ptr;
+        this->num_gpu_bytes += num_workspace_bytes;
+        NCCL_CHECK(ncclCommWindowRegister(
+            comm, this->workspace_symmetric_memory->ptr, this->workspace_symmetric_memory->num_bytes,
+            &window, NCCL_WIN_DEFAULT));
+        NCCL_CHECK(ncclGetLsaDevicePointer(window, 0, nvl_rank_idx, &mapped_window_ptr));
+
+        NCCL_CHECK(ncclCommWindowRegister(
+            comm, data_window_ptr, symmetric_memory->num_bytes,
+            &data_window, NCCL_WIN_GIN_ONLY));
+    } else {
+        NCCL_CHECK(ncclCommWindowRegister(comm, raw_window_ptr, this->symmetric_memory->num_bytes, &window, NCCL_WIN_DEFAULT)); //NCCL_WIN_STRICT_ORDERING
+        NCCL_CHECK(ncclGetLsaDevicePointer(window, 0, nvl_rank_idx, &mapped_window_ptr));
+    }
 
     // Get LSA pointers for all LSA peers
     // TODO: check whether this is correct for network with RDMA
@@ -154,8 +199,11 @@ void* NCCLSymmetricMemoryContext::get_sym_ptr(void* ptr, const int& dst_rank_idx
 
 void NCCLSymmetricMemoryContext::finalize() {
     // Deregister window
+    if (engram_only)
+        NCCL_CHECK(ncclCommWindowDeregister(comm, data_window));
     NCCL_CHECK(ncclCommWindowDeregister(comm, window));
     symmetric_memory.reset();
+    workspace_symmetric_memory.reset();
 
     // Destroy device communicator
     NCCL_CHECK(ncclDevCommDestroy(comm, static_cast<ncclDevComm_t*>(dev_comm.ptr)));

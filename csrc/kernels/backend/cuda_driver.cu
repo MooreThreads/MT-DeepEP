@@ -13,16 +13,26 @@ static CUstreamBatchMemOpParams create_mem_op(
     void *ptr, const int& value,
     const CUstreamBatchMemOpType& type,
     const CUstreamWaitValue_flags& wait_flag = CU_STREAM_WAIT_VALUE_EQ) {
-    CUstreamBatchMemOpParams params;
+    CUstreamBatchMemOpParams params{};
     if (type == CU_STREAM_MEM_OP_WRITE_VALUE_32) {
+#if defined(MUSART_VERSION)
+        params.operation = CU_STREAM_MEM_OP_WRITE_VALUE_64;
+        params.writeValue.value64 = static_cast<cuuint64_t>(value);
+#else
         params.operation = CU_STREAM_MEM_OP_WRITE_VALUE_32;
-        params.writeValue.address = reinterpret_cast<CUdeviceptr>(ptr);
         params.writeValue.value = value;
+#endif
+        params.writeValue.address = reinterpret_cast<CUdeviceptr>(ptr);
         params.writeValue.flags = 0;
     } else {
+#if defined(MUSART_VERSION)
+        params.operation = CU_STREAM_MEM_OP_WAIT_VALUE_64;
+        params.waitValue.value64 = static_cast<cuuint64_t>(value);
+#else
         params.operation = CU_STREAM_MEM_OP_WAIT_VALUE_32;
-        params.waitValue.address = reinterpret_cast<CUdeviceptr>(ptr);
         params.waitValue.value = value;
+#endif
+        params.waitValue.address = reinterpret_cast<CUdeviceptr>(ptr);
         params.waitValue.flags = wait_flag;
     }
     return params;

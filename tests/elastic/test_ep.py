@@ -1,6 +1,6 @@
 import argparse
 import os
-import torch
+import torch, torch_musa
 import torch.distributed as dist
 from typing import Union, Tuple, Optional
 
@@ -14,7 +14,7 @@ from deep_ep.utils.gate import get_unbalanced_scores
 from deep_ep.utils.envs import init_dist, init_seed, dist_print
 from deep_ep.utils.refs import dispatch as ref_dispatch
 from deep_ep.utils.refs import combine as ref_combine
-from deep_ep.utils.refs import generate_pre_combine_data, ordered_accumulate
+from deep_ep.utils.refs import generate_pre_combine_data, ordered_accumulate, index_rows, equal_values
 from deep_ep.utils.testing import bench_kineto
 
 
@@ -46,10 +46,10 @@ def fold_expanded(expanded: Union[Tuple[torch.Tensor], torch.Tensor],
     if not isinstance(expanded, torch.Tensor):
         return tuple(fold_expanded(t, indices, valid_mask) for t in expanded)
 
-    gathered = expanded[indices]
+    gathered = index_rows(expanded, indices)
     first_valid_idx = valid_mask.to(torch.int).argmax(dim=1)
-    folded = gathered[torch.arange(gathered.shape[0], device='cuda'), first_valid_idx]
-    result = (gathered == folded.unsqueeze(1)).all(dim=-1)
+    folded = index_rows(gathered, (torch.arange(gathered.shape[0], device='musa'), first_valid_idx))
+    result = equal_values(gathered, folded.unsqueeze(1)).all(dim=-1)
     result = result | (~valid_mask)
     assert result.all()
     return folded
@@ -78,6 +78,9 @@ def test_dispatch_combine(buffer: deep_ep.ElasticBuffer, args: argparse.Namespac
     if args.masked_ratio > 0:
         rand_mask = torch.rand_like(topk_idx, dtype=torch.float)
         topk_idx.masked_fill_(rand_mask < args.masked_ratio, -1)
+        # Always cover an empty fanout when testing masked expert selections.
+        if num_tokens > 0:
+            topk_idx[0].fill_(-1)
         topk_weights.masked_fill_(topk_idx < 0, 0)
 
     # Run all tests
@@ -91,11 +94,11 @@ def test_dispatch_combine(buffer: deep_ep.ElasticBuffer, args: argparse.Namespac
 
         # Random data
         # TODO: support top-k groups
-        x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device='cuda')
+        x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device='musa')
         x = per_token_cast_to_fp8(x) if use_fp8_dispatch else x
-        bias = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device='cuda') if num_bias == 1 else None
+        bias = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device='musa') if num_bias == 1 else None
         if num_bias == 2:
-            bias = tuple(torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device='cuda') for _ in range(num_bias))
+            bias = tuple(torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device='musa') for _ in range(num_bias))
             assert len(bias) == 2   # To prevent linter warning
 
         def get_recv_x_bf16(recv_x) -> torch.Tensor:
@@ -123,7 +126,7 @@ def test_dispatch_combine(buffer: deep_ep.ElasticBuffer, args: argparse.Namespac
                 reduced_combine_recipe = (False, False)
                 combine_recipe = (True, False)
             ref_y = generate_pre_combine_data(
-                dist.get_rank() * num_max_tokens_per_rank + torch.arange(num_tokens, device='cuda'),
+                dist.get_rank() * num_max_tokens_per_rank + torch.arange(num_tokens, device='musa'),
                 num_max_tokens_per_rank, num_topk, hidden)
             ref_y[topk_idx == -1] = 0
             ref_reduced_combined_y = ref_combine(
@@ -138,7 +141,7 @@ def test_dispatch_combine(buffer: deep_ep.ElasticBuffer, args: argparse.Namespac
                 num_experts, bias,
                 *combine_recipe
             )  # Reduce within rank, then globally, for non-expand combine mode
-            torch.cuda.synchronize()
+            torch.musa.synchronize()
 
         # Do dispatch
         dispatch_args = dict(
@@ -151,6 +154,8 @@ def test_dispatch_combine(buffer: deep_ep.ElasticBuffer, args: argparse.Namespac
             do_handle_copy=do_handle_copy, do_cpu_sync=args.do_cpu_sync)
         recv_x, recv_topk_idx, recv_topk_weights, handle, dispatch_event = \
             launch(buffer, 'dispatch', with_previous_event, async_with_compute_stream, dispatch_args)
+        if not args.skip_check:
+            assert torch.equal(handle.topk_idx, topk_idx), 'Dispatch handle must preserve all top-k indices'
         recv_x_bf16 = get_recv_x_bf16(recv_x)
 
         # Expanding mode
@@ -191,7 +196,7 @@ def test_dispatch_combine(buffer: deep_ep.ElasticBuffer, args: argparse.Namespac
         local_y = generate_pre_combine_data(src_token_global_idx, num_max_tokens_per_rank, num_topk, hidden)  # [num_recv_tokens, topk, hidden]
         local_y[recv_topk_idx[:num_recv_tokens] == -1] = 0
         local_reduced_y = ordered_accumulate(local_y)
-        input_for_combine = torch.empty_like(recv_x_bf16, dtype=torch.bfloat16, device='cuda')
+        input_for_combine = torch.empty_like(recv_x_bf16, dtype=torch.bfloat16, device='musa')
         input_for_combine[:num_recv_tokens] = local_reduced_y
 
         expanded_src_token_global_idx = expanded_handle.recv_src_metadata[:num_recv_tokens, 0]
@@ -201,7 +206,7 @@ def test_dispatch_combine(buffer: deep_ep.ElasticBuffer, args: argparse.Namespac
                 f'{ref_recv_src_token_idx=}, {sorted_expanded_src_token_global_idx=}'
         local_y_expand = generate_pre_combine_data(expanded_src_token_global_idx, num_max_tokens_per_rank, num_topk, hidden)  # [num_recv_tokens, topk, hidden]
         # We put an extra row to conveniently handle the -1 index
-        input_for_expand_combine = torch.empty((expanded_recv_x_bf16.shape[0] + 1, hidden), dtype=torch.bfloat16, device='cuda')
+        input_for_expand_combine = torch.empty((expanded_recv_x_bf16.shape[0] + 1, hidden), dtype=torch.bfloat16, device='musa')
         input_for_expand_combine[expanded_handle.recv_src_metadata[:num_recv_tokens, 2:].flatten()] = local_y_expand.view(-1, hidden)
         input_for_expand_combine = input_for_expand_combine[:-1, ...]
 
@@ -253,7 +258,7 @@ def test_dispatch_combine(buffer: deep_ep.ElasticBuffer, args: argparse.Namespac
             num_bytes_per_dispatch_token = safe_div(count_bytes(recv_x, recv_topk_idx, recv_topk_weights), recv_topk_idx.size(0))
             num_scaleup_bytes = num_bytes_per_dispatch_token * num_scaleup_recv_tokens  # Received via scaleup
             num_scaleout_bytes = num_bytes_per_dispatch_token * num_scaleout_send_tokens    # Send via scaleout
-            t, copy_t = bench_kineto(lambda: buffer.dispatch(**dispatch_args),
+            t, copy_t = bench_kineto(lambda: launch(buffer, 'dispatch', with_previous_event, async_with_compute_stream, dispatch_args),
                                     kernel_names=('dispatch_impl', 'dispatch_copy_epilogue_impl'),
                                     barrier_comm_profiling=True, barrier=buffer.barrier, trace_path=get_trace_path('dispatch'))
             dist_print(f'   * EP: {buffer.rank_idx:3}/{buffer.num_ranks} | '
@@ -264,7 +269,7 @@ def test_dispatch_combine(buffer: deep_ep.ElasticBuffer, args: argparse.Namespac
 
             # Test expanded dispatch performance
             num_bytes_per_dispatch_token_meta = safe_div(count_bytes(expanded_handle.recv_src_metadata), expanded_handle.recv_src_metadata.size(0))
-            t, copy_t = bench_kineto(lambda: buffer.dispatch(**expanded_dispatch_args),
+            t, copy_t = bench_kineto(lambda: launch(buffer, 'dispatch', with_previous_event, async_with_compute_stream, expanded_dispatch_args),
                                     kernel_names=('dispatch_impl', 'dispatch_copy_epilogue_impl'),
                                     barrier_comm_profiling=True, barrier=buffer.barrier, trace_path=get_trace_path('expanded_dispatch'))
             dist_print(f'   - EP: {buffer.rank_idx:3}/{buffer.num_ranks} | '
@@ -274,7 +279,7 @@ def test_dispatch_combine(buffer: deep_ep.ElasticBuffer, args: argparse.Namespac
                     f'copy: {(num_recv_tokens * (num_bytes_per_dispatch_token_meta + num_bytes_per_dispatch_token) + num_expanded_tokens * num_bytes_per_dispatch_token) / copy_t / 1e9:.0f} GB/s, {copy_t * 1e6:.3f} us')
 
             # Test cached dispatch performance
-            t, copy_t = bench_kineto(lambda: buffer.dispatch(**cached_dispatch_args),
+            t, copy_t = bench_kineto(lambda: launch(buffer, 'dispatch', with_previous_event, async_with_compute_stream, cached_dispatch_args),
                                     kernel_names=('dispatch_impl', 'dispatch_copy_epilogue_impl'),
                                     barrier_comm_profiling=True, barrier=buffer.barrier, trace_path=get_trace_path('cached_dispatch'))
             dist_print(f'   # EP: {buffer.rank_idx:3}/{buffer.num_ranks} | '
@@ -336,7 +341,7 @@ def test_dispatch_combine(buffer: deep_ep.ElasticBuffer, args: argparse.Namespac
                 return num_scaleout_tokens * num_bytes_per_combine_token, num_scaleup_tokens * num_bytes_per_combine_token, num_reduction_read_tokens * num_bytes_per_combine_token
 
             num_scaleout_bytes, num_scaleup_bytes, num_reduction_read_bytes = get_combine_bytes(False)
-            t, copy_t = bench_kineto(lambda: buffer.combine(**combine_args),
+            t, copy_t = bench_kineto(lambda: launch(buffer, 'combine', with_previous_event, async_with_compute_stream, combine_args),
                                     kernel_names=('combine_impl', 'combine_reduce_epilogue_impl'),
                                     barrier_comm_profiling=True, barrier=buffer.barrier, trace_path=get_trace_path('combine'))
             dist_print(f'   @ EP: {buffer.rank_idx:3}/{buffer.num_ranks} | '
@@ -347,7 +352,7 @@ def test_dispatch_combine(buffer: deep_ep.ElasticBuffer, args: argparse.Namespac
 
             # Test reduced combine performance
             num_scaleout_bytes, num_scaleup_bytes, num_reduction_read_bytes = get_combine_bytes(True)
-            t, copy_t = bench_kineto(lambda: buffer.combine(**reduced_combine_args),
+            t, copy_t = bench_kineto(lambda: launch(buffer, 'combine', with_previous_event, async_with_compute_stream, reduced_combine_args),
                                     kernel_names=('combine_impl', 'combine_reduce_epilogue_impl'),
                                     barrier_comm_profiling=True, barrier=buffer.barrier, trace_path=get_trace_path('reduced_combine'))
             dist_print(f'   + EP: {buffer.rank_idx:3}/{buffer.num_ranks} | '
@@ -404,7 +409,7 @@ def test_dispatch_combine(buffer: deep_ep.ElasticBuffer, args: argparse.Namespac
                     assert torch.equal(expanded_recv_topk_weights, expanded_recv_topk_weights_twice)  # Only check for `topk_weight` if `expert_alignment == 1`, since its padding isn't initialized
 
             # Test cumulative stats counter
-            cumulative_local_expert_recv_stats = torch.zeros((num_local_experts, ), dtype=torch.int, device='cuda')
+            cumulative_local_expert_recv_stats = torch.zeros((num_local_experts, ), dtype=torch.int, device='musa')
             dispatch_args['cumulative_local_expert_recv_stats'] = cumulative_local_expert_recv_stats
             launch(buffer, 'dispatch', with_previous_event, async_with_compute_stream, dispatch_args)
 
@@ -433,7 +438,7 @@ def test_dispatch_combine(buffer: deep_ep.ElasticBuffer, args: argparse.Namespac
 
             # Cached checks
             if use_fp8_dispatch:
-                assert torch.equal(recv_x[0], cached_recv_x[0])
+                assert equal_values(recv_x[0], cached_recv_x[0]).all()
                 assert torch.equal(recv_x[1], cached_recv_x[1])
             else:
                 assert torch.equal(recv_x, cached_recv_x)
@@ -493,11 +498,11 @@ def test_dispatch_combine(buffer: deep_ep.ElasticBuffer, args: argparse.Namespac
                     ref_mask = ref_recv_topk_idx[rank_start_idx:rank_end_idx] < 0
                     for ref_t, t, do_mask in check_list:
                         ref_t = ref_t[rank_start_idx:rank_end_idx]
-                        t = t[sorted_indices]
+                        t = index_rows(t, sorted_indices)
                         if do_mask:
                             ref_t = ref_t.masked_fill(ref_mask, 0)
                             t = t.masked_fill(ref_mask, 0)
-                        assert torch.equal(ref_t, t), f'{ref_t=}, {t=}'
+                        assert equal_values(ref_t, t).all(), f'{ref_t=}, {t=}'
 
             # Combined data should also be bitwise-identical
             assert torch.equal(combined_x, ref_combined_y), \

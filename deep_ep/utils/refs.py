@@ -7,6 +7,19 @@ from .envs import get_global_seed
 from .math import ceil_div
 
 
+def index_rows(t: torch.Tensor, indices) -> torch.Tensor:
+    if t.device.type == 'musa' and t.dtype == torch.float8_e4m3fn:
+        indexed = t.contiguous().view(torch.uint8)[indices].contiguous().view(torch.float8_e4m3fn)
+        return indexed
+    return t[indices]
+
+
+def equal_values(lhs: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
+    if lhs.device.type == 'musa' and lhs.dtype == torch.float8_e4m3fn:
+        return lhs.contiguous().view(torch.uint8) == rhs.contiguous().view(torch.uint8)
+    return lhs == rhs
+
+
 def dispatch(x: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
              topk_idx: torch.Tensor, topk_weights: Optional[torch.Tensor],
              num_max_tokens_per_rank: int, num_experts: int):
@@ -69,8 +82,8 @@ def dispatch(x: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
         num_send_tokens_per_rank[dst_rank_idx] = indices_to_send.numel()
 
         # Select the data for tokens
-        x_to_send = x[indices_to_send]
-        sf_to_send = sf[indices_to_send] if use_fp8 else None
+        x_to_send = index_rows(x, indices_to_send)
+        sf_to_send = index_rows(sf, indices_to_send) if use_fp8 else None
         topk_idx_to_send = topk_idx[indices_to_send]
         topk_weights_to_send = topk_weights[indices_to_send]
         masked_topk_idx = torch.where((expert_start_idx <= topk_idx_to_send) & (topk_idx_to_send < expert_end_idx),

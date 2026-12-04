@@ -1,24 +1,24 @@
-import torch
+import torch, torch_musa
 
 
 def generate_topk_idx(rank_count: torch.Tensor, num_tokens: int, num_experts: int, num_ranks: int, num_topk: int) -> torch.Tensor:
     """
     Map rank count to expert indices
     """
-    assert torch.equal(torch.sum(rank_count, dim=1), torch.ones(num_tokens, dtype=torch.int, device='cuda') * num_topk)
+    assert torch.equal(torch.sum(rank_count, dim=1), torch.ones(num_tokens, dtype=torch.int, device='musa') * num_topk)
     assert (num_tokens, num_ranks) == rank_count.shape
     num_experts_per_rank = num_experts // num_ranks
 
     # Generate base value
-    base_vals = torch.arange(num_experts, device='cuda').view(1, num_ranks, num_experts_per_rank).expand(num_tokens, num_ranks, num_experts_per_rank)
+    base_vals = torch.arange(num_experts, device='musa').view(1, num_ranks, num_experts_per_rank).expand(num_tokens, num_ranks, num_experts_per_rank)
 
     # Randomize the ordering within each row
-    rand_vals = torch.rand(num_tokens, num_ranks, num_experts_per_rank, device='cuda')
+    rand_vals = torch.rand(num_tokens, num_ranks, num_experts_per_rank, device='musa')
     perm_indices = torch.argsort(rand_vals, dim=-1)
     permuted = torch.gather(base_vals, 2, perm_indices)
 
     # Create the mask
-    k_idx = torch.arange(num_experts_per_rank, device='cuda').view(1, 1, num_experts_per_rank).expand(num_tokens, num_ranks, num_experts_per_rank)
+    k_idx = torch.arange(num_experts_per_rank, device='musa').view(1, 1, num_experts_per_rank).expand(num_tokens, num_ranks, num_experts_per_rank)
     rank_count_expanded = rank_count.unsqueeze(2).expand(num_tokens, num_ranks, num_experts_per_rank)
     mask = k_idx < rank_count_expanded
 
@@ -43,7 +43,7 @@ def generate_rank_count(num_tokens: int, num_experts: int, num_ranks: int, num_t
     assert ratio >= 1.0, 'ratio must be no less than 1.0'
 
     # Generate rank count of each token from random distribution
-    random_scores = torch.rand(num_tokens, num_experts, device='cuda')
+    random_scores = torch.rand(num_tokens, num_experts, device='musa')
     topk_weights_, topk_indices = torch.topk(random_scores, num_topk, dim=1, largest=True, sorted=False)
     topk_indices //= num_experts_per_rank
     sorted_topk_indices = torch.sort(topk_indices, dim=1)[0]
@@ -70,28 +70,28 @@ def generate_rank_count(num_tokens: int, num_experts: int, num_ranks: int, num_t
 
     # Tokens that the special rank can optionally be in topk
     optional_token_indices = torch.where(must_mask == 0)[0]
-    optional_token_indices = optional_token_indices[torch.randperm(num_tokens - must_count, device='cuda')][:special_token_count - must_count]
+    optional_token_indices = optional_token_indices[torch.randperm(num_tokens - must_count, device='musa')][:special_token_count - must_count]
     must_token_indices = torch.where(must_mask != 0)[0]
     special_token_row_index = torch.cat(([must_token_indices, optional_token_indices]))
 
     # Generate permutations for normal ranks
-    rank_perm = (torch.randperm(num_normal_ranks, device='cuda') + 1).repeat(num_tokens * num_topk // num_normal_ranks + 1)
+    rank_perm = (torch.randperm(num_normal_ranks, device='musa') + 1).repeat(num_tokens * num_topk // num_normal_ranks + 1)
 
     # Compute cumulative sum of a to get starting indices in b for each row
-    a_cumsum = torch.cumsum(torch.cat((torch.tensor([0], device='cuda'), a)), dim=0)
+    a_cumsum = torch.cumsum(torch.cat((torch.tensor([0], device='musa'), a)), dim=0)
     row_starts = a_cumsum[:-1]  # Starting indices for each row in b, shape (n,)
 
     # Insert special rank index into the permutation for special tokens
-    rank_perm_with_special_rank = torch.zeros(num_tokens * num_topk, dtype=torch.long, device='cuda')  # (n * k,)
-    special_token_mask = torch.zeros(num_tokens * num_topk, dtype=torch.bool, device='cuda')
+    rank_perm_with_special_rank = torch.zeros(num_tokens * num_topk, dtype=torch.long, device='musa')  # (n * k,)
+    special_token_mask = torch.zeros(num_tokens * num_topk, dtype=torch.bool, device='musa')
     special_token_flattened_row_index = row_starts[special_token_row_index]
     special_token_mask[special_token_flattened_row_index] = 1
-    all_indices = torch.arange(num_tokens * num_topk, device='cuda')
+    all_indices = torch.arange(num_tokens * num_topk, device='musa')
     non_special_indices = all_indices[special_token_mask != True]
     rank_perm_with_special_rank[non_special_indices] = rank_perm[:len(non_special_indices)]
 
     # Create column index grids
-    col_idx = torch.arange(num_topk, device='cuda').view(1, num_topk)  # (1, num_topk)
+    col_idx = torch.arange(num_topk, device='musa').view(1, num_topk)  # (1, num_topk)
 
     # Compute modulo indices: col_idx % a[i] for each row
     # torch.max is used to avoid zeros in case a[i] = 0 (which happens when the only topk rank is the special rank)
@@ -104,11 +104,11 @@ def generate_rank_count(num_tokens: int, num_experts: int, num_ranks: int, num_t
     result = rank_perm_with_special_rank[b_indices]
 
     # Shuffle rows randomly to avoid any pattern
-    shuffle_indices = torch.randperm(num_tokens, device='cuda')
+    shuffle_indices = torch.randperm(num_tokens, device='musa')
     result = result[shuffle_indices]  # Shuffle rows
 
     # Create rank count tensor
-    rank_count = torch.zeros((num_tokens, num_ranks), dtype=torch.int32, device='cuda')
+    rank_count = torch.zeros((num_tokens, num_ranks), dtype=torch.int32, device='musa')
     rank_count.scatter_add_(dim=1, index=result, src=torch.ones_like(result, dtype=torch.int32))
     return rank_count
 
@@ -125,12 +125,12 @@ def get_precise_unbalanced_scores(num_tokens: int, num_experts: int, num_ranks: 
 
     # Generate scores in a low distribution
     threshold = 0.9
-    scores = torch.empty((num_tokens, num_experts), dtype=torch.float32, device='cuda')
+    scores = torch.empty((num_tokens, num_experts), dtype=torch.float32, device='musa')
     scores.uniform_(to=threshold)
 
     # Generate topk indices and change their scores to a high distribution
     topk_idx = generate_topk_idx(rank_count, num_tokens, num_experts, num_ranks, num_topk)
-    topk_scores = torch.empty((num_tokens, num_topk), dtype=torch.float32, device='cuda')
+    topk_scores = torch.empty((num_tokens, num_topk), dtype=torch.float32, device='musa')
     topk_scores.uniform_(threshold + 1e-6, 1.0)
     row_idx = torch.arange(num_tokens).unsqueeze(1).expand(num_tokens, num_topk)
     scores[row_idx, topk_idx] = topk_scores
@@ -139,7 +139,7 @@ def get_precise_unbalanced_scores(num_tokens: int, num_experts: int, num_ranks: 
 
 def get_scores_by_factor(num_tokens: int, num_experts: int, num_ranks: int, factor: float) -> torch.Tensor:
     num_experts_per_rank = num_experts // num_ranks
-    scores = torch.empty((num_tokens, num_experts), dtype=torch.float32, device='cuda')
+    scores = torch.empty((num_tokens, num_experts), dtype=torch.float32, device='musa')
     scores[:, :num_experts_per_rank].uniform_(to=factor)
     scores[:, num_experts_per_rank:].uniform_(to=1)
     return scores

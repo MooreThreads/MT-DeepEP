@@ -3,7 +3,7 @@
 #include "compiled.cuh"
 
 #ifndef SETUP_LAUNCH_CONFIG
-#ifndef DISABLE_SM90_FEATURES
+#if !defined(DISABLE_SM90_FEATURES) && !USE_MUSA
 #define SETUP_LAUNCH_CONFIG(num_sms, num_threads, stream)                       \
     cudaLaunchConfig_t cfg = {(num_sms), (num_threads), 0, stream, nullptr, 0}; \
     cudaLaunchAttribute attr[2];                                                \
@@ -24,7 +24,7 @@
 #endif
 
 #ifndef LAUNCH_KERNEL
-#ifndef DISABLE_SM90_FEATURES
+#if !defined(DISABLE_SM90_FEATURES) && !USE_MUSA
 #define LAUNCH_KERNEL(config, kernel, ...) CUDA_RUNTIME_CHECK(cudaLaunchKernelEx(config, kernel, ##__VA_ARGS__))
 #else
 #define LAUNCH_KERNEL(config, kernel, ...)                                                 \
@@ -41,7 +41,7 @@
 #endif
 
 #ifndef SET_SHARED_MEMORY_FOR_TMA
-#ifndef DISABLE_SM90_FEATURES
+#if !defined(DISABLE_SM90_FEATURES) && !USE_MUSA
 #define SET_SHARED_MEMORY_FOR_TMA(kernel)                                                                                \
     EP_HOST_ASSERT(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size) == cudaSuccess); \
     cfg.dynamicSmemBytes = smem_size;
@@ -118,6 +118,8 @@
             case_macro(2560);                               \
         case 3072:                                          \
             case_macro(3072); /* for gpt-oss */             \
+        case 3584:                                          \
+            case_macro(3584); /* for kimi3 */               \
         case 4096:                                          \
             case_macro(4096);                               \
         case 5120:                                          \

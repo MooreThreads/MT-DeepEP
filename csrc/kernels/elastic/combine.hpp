@@ -171,7 +171,9 @@ static void* launch_combine(void* x,
         .scaleout_rank_idx = scaleout_rank_idx, .scaleup_rank_idx = scaleup_rank_idx,
         .num_reduced_tokens = num_reduced_tokens,
         // NOTES: make cluster dim 2 to overlap with clustered computation kernels
-        .launch_args = jit::LaunchArgs(num_sms, num_threads, num_smem_bytes, 2 - (num_sms % 2), true)
+        .launch_args = jit::LaunchArgs(num_sms, num_threads,
+                                       num_scaleout_ranks > 1 ? num_smem_bytes : 0,
+                                       2 - (num_sms % 2), true)
     };
     const auto code = CombineRuntime::generate(args);
     const auto runtime = jit::compiler->build("combine", code);
@@ -279,7 +281,9 @@ static void launch_combine_reduce_epilogue(void* combined_x,
         .bias_0 = bias_0, .bias_1 = bias_1,
         .num_combined_tokens = num_combined_tokens,
         .scaleout_rank_idx = scaleout_rank_idx, .scaleup_rank_idx = scaleup_rank_idx,
-        .launch_args = jit::LaunchArgs(num_sms, num_threads, num_smem_bytes, 1, false, true)
+        .launch_args = jit::LaunchArgs(num_sms, num_threads,
+                                       num_scaleout_ranks > 1 ? num_smem_bytes : 0,
+                                       1, false, true)
     };
     const auto code = CombineReduceEpilogueRuntime::generate(args);
     const auto runtime = jit::compiler->build("combine_reduce_epilogue", code);

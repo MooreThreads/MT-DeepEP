@@ -55,6 +55,7 @@ public:
 
         // The compiler flags applied to all derived compilers
         signature = "unknown-compiler";
+#if 0
         flags = fmt::format("-std=c++{} --diag-suppress=39,161,174,177,186,940,3012 "
                             "--ptxas-options=--register-usage-level=10",
                             get_env<int>("EP_JIT_CPP_STANDARD", 20));
@@ -62,6 +63,10 @@ public:
             flags += " --ptxas-options=--verbose";
         if (get_env("EP_JIT_DEBUG", 0) or get_env("EP_JIT_WITH_LINEINFO", 0))
             flags += " -Xcompiler -rdynamic -lineinfo";
+#else
+        flags = fmt::format("-std=c++{} -O3",
+                            get_env<int>("EP_JIT_CPP_STANDARD", 20));
+#endif
         if (get_env("EP_GIN_GDAKI_DEBUG", 0))
             flags += " -DNCCL_DEVICE_GIN_GDAKI_ENABLE_DEBUG=1";
         flags += fmt::format(" -I {}/include", nccl_root.c_str());
@@ -194,15 +199,21 @@ class NVCCCompiler final: public Compiler {
         // The version should be at least 12.3
         int major, minor;
         std::smatch match;
+#if 0
         EP_HOST_ASSERT(std::regex_search(output, match, std::regex(R"(release (\d+\.\d+))")));
         std::sscanf(match[1].str().c_str(), "%d.%d", &major, &minor);
         EP_HOST_ASSERT((major > 12 or (major == 12 and minor >= 3)) and "NVCC version should be >= 12.3");
+#else
+        EP_HOST_ASSERT(std::regex_search(output, match, std::regex(R"(mcc version (\d+\.\d+))")));
+        std::sscanf(match[1].str().c_str(), "%d.%d", &major, &minor);
+#endif
         return {major, minor};
     }
 
 public:
     NVCCCompiler() {
         // Override the compiler signature
+#if 0
         nvcc_path = cuda_home / "bin" / "nvcc";
         cuobjdump_path = cuda_home / "bin" / "cuobjdump";
         if (const auto env_nvcc_path = get_env<std::string>("EP_JIT_NVCC_COMPILER"); not env_nvcc_path.empty())
@@ -217,6 +228,26 @@ public:
                             "--compiler-options=-fPIC,-O3,-fconcepts,-Wno-deprecated-declarations,-Wno-abi "
                             "-O3 --expt-relaxed-constexpr --expt-extended-lambda",
                             flags, library_include_path.c_str(), arch);
+#else
+        nvcc_path = cuda_home / "bin" / "mcc";
+        const auto musa_wrapper_path = library_include_path / "musa";
+        if (const auto env_nvcc_path = get_env<std::string>("EP_JIT_NVCC_COMPILER"); not env_nvcc_path.empty())
+            nvcc_path = env_nvcc_path;
+        const auto [nvcc_major, nvcc_minor] = get_nvcc_version();
+        signature = fmt::format("MCC{}.{}", nvcc_major, nvcc_minor);
+
+        // The override the compiler flags
+        const auto [arch_major, arch_minor] = device_runtime->get_arch_pair();
+        const auto arch = fmt::format("mp_{}{}", arch_major, arch_minor);
+        flags = fmt::format("{} -I{} -I{} --offload-arch={} "
+                            "-fPIC -O3 -Wno-deprecated-declarations -Wno-abi",
+                            flags, library_include_path.c_str(), musa_wrapper_path.c_str(), arch);
+        const int hybrid_musa_tme_default = arch_major == 3 and (arch_minor == 1 or arch_minor == 2);
+        const int hybrid_musa_tme = get_env<int>("EP_HYBRID_MUSA_TME", hybrid_musa_tme_default);
+        EP_HOST_ASSERT(hybrid_musa_tme == 0 or hybrid_musa_tme == 1);
+        if (hybrid_musa_tme == 1)
+            flags += " -DEP_HYBRID_MUSA_TME=1";
+#endif
     }
 
     void compile(const std::string &code, const std::filesystem::path& dir_path,
@@ -229,8 +260,13 @@ public:
         // Compile to CUBIN
         // Avoid cwd files shadowing C++ standard library headers
         const auto compile_dir = make_tmp_dir();
+#if 0
         const auto command = fmt::format("cd {} && {} {} -cubin -o {} {}",
             compile_dir.c_str(), nvcc_path.c_str(), code_path.c_str(), cubin_path.c_str(), flags);
+#else
+        const auto command = fmt::format("cd {} && {} -x musa {} -fgpu-rdc --musa-device-only -fuse-ld=lld -o {} {}",
+            compile_dir.c_str(), nvcc_path.c_str(), code_path.c_str(), cubin_path.c_str(), flags);
+#endif
         if (get_env("EP_JIT_DEBUG", 0) or get_env("EP_JIT_PRINT_COMPILER_COMMAND", 0))
             printf("Running NVCC command: %s\n", command.c_str());
         const auto [return_code, output] = call_external_command(command);
@@ -241,8 +277,13 @@ public:
 
         // Compile to PTX if needed
         if (ptx_path.has_value()) {
+#if 0
             const auto ptx_command = fmt::format("cd {} && {} {} -ptx -o {} {}",
                 compile_dir.c_str(), nvcc_path.c_str(), code_path.c_str(), ptx_path->c_str(), flags);
+#else
+            const auto ptx_command = fmt::format("cd {} && {} -x musa {} --musa-device-only -S -o {} {}",
+                compile_dir.c_str(), nvcc_path.c_str(), code_path.c_str(), ptx_path->c_str(), flags);
+#endif
             if (get_env("EP_JIT_DEBUG", 0) or get_env("EP_JIT_PRINT_COMPILER_COMMAND", 0))
                 printf("Running NVCC PTX command: %s\n", ptx_command.c_str());
             const auto [ptx_return_code, ptx_output] = call_external_command(ptx_command);

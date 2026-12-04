@@ -28,6 +28,10 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#if defined(__MUSACC__)
+#define USE_MUSA 1
+#endif
+
 #ifndef DISABLE_SM90_FEATURES
 #include <cuda_fp8.h>
 #else

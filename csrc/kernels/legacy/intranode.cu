@@ -58,7 +58,7 @@ __global__ void notify_dispatch(const int* num_tokens_per_rank,
         int num_experts_per_rank = num_experts / kNumRanks;
         if (thread_id < kNumRanks) {
             per_rank_buffer[rank * kNumRanks + thread_id] = num_tokens_per_rank[thread_id];
-            #pragma unroll
+            // #pragma unroll
             for (int i = 0; i < num_experts_per_rank; ++i)
                 per_expert_buffer[rank * num_experts_per_rank + i] = num_tokens_per_expert[thread_id * num_experts_per_rank + i];
         }
@@ -90,12 +90,12 @@ __global__ void notify_dispatch(const int* num_tokens_per_rank,
         __syncthreads();
 
         // Copy rank size prefix matrix to another tensor
-        #pragma unroll
+        // #pragma unroll
         for (int i = thread_id; i < kNumRanks * kNumRanks; i += num_threads)
             rank_prefix_matrix_copy[i] = local_per_rank_buffer[i];
 
         // Extra memset for later communication queue
-        #pragma unroll
+        // #pragma unroll
         for (int i = thread_id; i < num_memset_int; i += num_threads)
             local_per_expert_buffer[i] = 0;
 
@@ -119,7 +119,7 @@ __global__ void notify_dispatch(const int* num_tokens_per_rank,
 
         // Pre-compute prefix sum for all channels
         if (thread_id == 0) {
-            #pragma unroll
+            // #pragma unroll
             for (int i = 1; i < num_channels; ++i)
                 channel_prefix_matrix[dst_rank * num_channels + i] += channel_prefix_matrix[dst_rank * num_channels + i - 1];
         }
@@ -181,10 +181,10 @@ __global__ void cached_notify_dispatch(
     // Copy and clean
     auto thread_id = static_cast<int>(threadIdx.x), num_threads = static_cast<int>(blockDim.x);
     auto ptr = static_cast<int*>(buffer_ptrs[rank]);
-    #pragma unroll
+    // #pragma unroll
     for (int i = thread_id; i < kNumRanks * kNumRanks; i += num_threads)
         ptr[i] = rank_prefix_matrix[i];
-    #pragma unroll
+    // #pragma unroll
     for (int i = thread_id; i < num_memset_int; i += num_threads)
         ptr[kNumRanks * kNumRanks + i] = 0;
 
@@ -291,7 +291,7 @@ __global__ void __launch_bounds__(kNumThreads, 1) dispatch(int4* recv_x,
         ptr, num_channels_total * num_recv_buffer_tokens * num_scales, channel_rank_offset * num_recv_buffer_tokens * num_scales);
 
     // TMA stuffs
-#ifndef DISABLE_SM90_FEATURES
+#if !defined(DISABLE_SM90_FEATURES) && !USE_MUSA
     extern __shared__ __align__(1024) uint8_t smem_buffer[];
     auto half_hidden_int4 = hidden_int4 / 2;
     auto half_hidden_bytes = half_hidden_int4 * static_cast<int>(sizeof(int4));
@@ -304,6 +304,15 @@ __global__ void __launch_bounds__(kNumThreads, 1) dispatch(int4* recv_x,
         EP_DEVICE_ASSERT(hidden_int4 % 2 == 0 and half_hidden_bytes + sizeof(uint64_t) <= kNumTMABytesPerWarp);
     }
     __syncwarp();
+#endif
+
+#if USE_MUSA
+    __musa::async_barrier bars[kNumRanks];
+    for (int i = 0; i < kNumRanks; ++i) {
+      bars[i] = __musa::async_barrier(i+1);
+      bars[i].init_arrival(num_threads_per_rank / 32);
+    }
+    __syncthreads_lm();
 #endif
 
     if (is_sender) {
@@ -341,12 +350,13 @@ __global__ void __launch_bounds__(kNumThreads, 1) dispatch(int4* recv_x,
                     int num_used_slots = cached_channel_tail_idx - ld_volatile_global(channel_head_idx.buffer());
                     if (num_recv_buffer_tokens - num_used_slots >= num_max_send_tokens)
                         break;
-
+#ifdef ENABLE_TIMEOUT_CHECK
                     // Rare cases to loop again
                     if (clock64() - start_time > LEGACY_NUM_TIMEOUT_CYCLES) {
                         printf("DeepEP timeout for dispatch senders, rank %d, responsible_channel = %d\n", rank, responsible_channel);
                         trap();
                     }
+#endif
                 }
             }
             __syncwarp();
@@ -371,7 +381,7 @@ __global__ void __launch_bounds__(kNumThreads, 1) dispatch(int4* recv_x,
                     // Copy data
                     auto shifted_channel_x_buffers = channel_x_buffers.buffer() + dst_slot_idx * hidden_int4;
                     auto shifted_x = x + token_idx * hidden_int4;
-                    UNROLLED_WARP_COPY(5, lane_id, hidden_int4, shifted_channel_x_buffers, shifted_x, __ldg, st_na_global);
+                    UNROLLED_WARP_COPY(1, lane_id, hidden_int4, shifted_channel_x_buffers, shifted_x, ld_nc_global, st_volatile_global);
 
                     // Copy source index
                     if (elect_one_sync())
@@ -393,7 +403,7 @@ __global__ void __launch_bounds__(kNumThreads, 1) dispatch(int4* recv_x,
                     }
 
                     // Copy `x_scales`
-                    #pragma unroll
+                    // #pragma unroll
                     for (int i = lane_id; i < num_scales; i += 32) {
                         auto offset = token_idx * scale_token_stride + i * scale_hidden_stride;
                         channel_x_scales_buffers[dst_slot_idx * num_scales + i] = __ldg(x_scales + offset);
@@ -406,7 +416,12 @@ __global__ void __launch_bounds__(kNumThreads, 1) dispatch(int4* recv_x,
 
             // Move tail index
             // NOTES: here all warps should share the same new tail
+#if USE_MUSA
+            unsigned phase_id = bars[responsible_rank].arrive();
+            bars[responsible_rank].wait(phase_id);
+#else
             asm volatile("bar.sync %0, %1;" ::"r"(responsible_rank), "r"(num_threads_per_rank));
+#endif
             if (send_warp_id_in_rank == 0 and elect_one_sync())
                 st_release_sys_global(channel_tail_idx.buffer(), cached_channel_tail_idx);
         }
@@ -448,6 +463,7 @@ __global__ void __launch_bounds__(kNumThreads, 1) dispatch(int4* recv_x,
         while (num_tokens_to_recv > 0) {
             // NOTES: unlike the sender, the receiver must ensure that the tail indices hold by different warps are the same
             while (recv_thread_id_in_rank == 0) {
+                __threadfence_system_noflush();
                 cached_channel_tail_idx = ld_acquire_sys_global(channel_tail_idx.buffer());
 
                 // Ready to copy
@@ -455,7 +471,7 @@ __global__ void __launch_bounds__(kNumThreads, 1) dispatch(int4* recv_x,
                     shared_channel_tail_idx[responsible_rank] = cached_channel_tail_idx;
                     break;
                 }
-
+#ifdef ENABLE_TIMEOUT_CHECK
                 // Timeout check
                 if (clock64() - start_time > LEGACY_NUM_TIMEOUT_CYCLES) {
                     printf("DeepEP timeout for dispatch receivers, rank %d, responsible_channel = %d, tokens remained: %d\n",
@@ -464,10 +480,16 @@ __global__ void __launch_bounds__(kNumThreads, 1) dispatch(int4* recv_x,
                            num_tokens_to_recv);
                     trap();
                 }
+#endif
             }
 
             // Synchronize queue tail
+#if USE_MUSA
+            unsigned phase_id = bars[responsible_rank].arrive();
+            bars[responsible_rank].wait(phase_id);
+#else
             asm volatile("bar.sync %0, %1;" ::"r"(responsible_rank), "r"(num_threads_per_rank));
+#endif
             cached_channel_tail_idx = shared_channel_tail_idx[responsible_rank];
 
             // Copy data
@@ -476,7 +498,7 @@ __global__ void __launch_bounds__(kNumThreads, 1) dispatch(int4* recv_x,
                 int token_idx_in_buffer = (cached_channel_head_idx + chunk_idx) % num_recv_buffer_tokens;
                 auto shifted_buffer_x_int4 = channel_x_buffers.buffer() + token_idx_in_buffer * hidden_int4;
                 auto shifted_recv_x_int4 = recv_x + static_cast<int64_t>(total_offset + chunk_idx) * hidden_int4;
-#ifndef DISABLE_SM90_FEATURES
+#if !defined(DISABLE_SM90_FEATURES) && !USE_MUSA
                 #pragma unroll
                 for (int i = 0; i < 2; ++i) {
                     tma_store_wait<0>();
@@ -489,19 +511,19 @@ __global__ void __launch_bounds__(kNumThreads, 1) dispatch(int4* recv_x,
                 }
                 __syncwarp();
 #else
-                UNROLLED_WARP_COPY(5, lane_id, hidden_int4, shifted_recv_x_int4, shifted_buffer_x_int4, ld_nc_global, st_na_global);
+                UNROLLED_WARP_COPY(1, lane_id, hidden_int4, shifted_recv_x_int4, shifted_buffer_x_int4, ld_nc_global, st_na_global);
 #endif
             }
 
             // Copy `src_idx`
-            #pragma unroll 4
+            // #pragma unroll 4
             for (int chunk_idx = cached_channel_head_idx + recv_thread_id_in_rank; chunk_idx < cached_channel_tail_idx;
                  chunk_idx += 32 * num_recv_warps_per_rank)
                 recv_src_idx[total_offset + chunk_idx - cached_channel_head_idx] =
                     ld_nc_global(channel_src_idx_buffers.buffer() + chunk_idx % num_recv_buffer_tokens);
 
             // Copy `topk_idx` and `topk_weights`
-            #pragma unroll 4
+            // #pragma unroll 4
             for (int idx = recv_thread_id_in_rank; idx < num_recv_tokens * num_topk; idx += 32 * num_recv_warps_per_rank) {
                 int chunk_idx = idx / num_topk, token_topk_idx = idx % num_topk;
                 int token_idx_in_buffer = (cached_channel_head_idx + chunk_idx) % num_recv_buffer_tokens;
@@ -512,7 +534,7 @@ __global__ void __launch_bounds__(kNumThreads, 1) dispatch(int4* recv_x,
             }
 
             // Copy `x_scales`
-            #pragma unroll 4
+            // #pragma unroll 4
             for (int i = recv_thread_id_in_rank; i < num_recv_tokens * num_scales; i += 32 * num_recv_warps_per_rank) {
                 int chunk_idx = i / num_scales, scales_idx = i % num_scales;
                 int token_idx_in_buffer = (cached_channel_head_idx + chunk_idx) % num_recv_buffer_tokens;
@@ -523,7 +545,12 @@ __global__ void __launch_bounds__(kNumThreads, 1) dispatch(int4* recv_x,
             // Move queue
             cached_channel_head_idx += num_recv_tokens;
             total_offset += num_recv_tokens;
+#if USE_MUSA
+            phase_id = bars[responsible_rank].arrive();
+            bars[responsible_rank].wait(phase_id);
+#else
             asm volatile("bar.sync %0, %1;" ::"r"(responsible_rank), "r"(num_threads_per_rank));
+#endif
             if (recv_warp_id_in_rank == num_recv_warps_per_rank - 1 and elect_one_sync())
                 st_relaxed_sys_global(channel_head_idx.buffer(), cached_channel_head_idx);
 
@@ -539,7 +566,7 @@ __global__ void __launch_bounds__(kNumThreads, 1) dispatch(int4* recv_x,
         const auto clean_start = num_recv_tokens * num_topk + sm_id * kNumThreads;
         const auto clean_end = num_worst_tokens * num_topk;
         const auto clean_stride = num_sms * kNumThreads;
-        #pragma unroll
+        // #pragma unroll
         for (int i = clean_start + thread_id; i < clean_end; i += clean_stride)
             recv_topk_idx[i] = -1;
     }
@@ -573,9 +600,9 @@ void dispatch(void* recv_x,
               int num_sms,
               int num_max_send_tokens,
               int num_recv_buffer_tokens) {
-    constexpr int kNumThreads = 768;
+    constexpr int kNumThreads = 512;
     constexpr int kNumTMABytesPerWarp = 8192;
-#ifndef DISABLE_SM90_FEATURES
+#if !defined(DISABLE_SM90_FEATURES) && !USE_MUSA
     constexpr int smem_size = kNumTMABytesPerWarp * (kNumThreads / 32);
 #endif
 
@@ -634,7 +661,7 @@ __global__ void cached_notify_combine(
         // Clean
         auto thread_id = static_cast<int>(threadIdx.x), num_threads = static_cast<int>(blockDim.x);
         auto ptr = static_cast<int*>(buffer_ptrs[rank]);
-        #pragma unroll
+        // #pragma unroll
         for (int i = thread_id; i < num_memset_int; i += num_threads)
             ptr[i] = 0;
 
@@ -653,7 +680,7 @@ __global__ void cached_notify_combine(
 
         // NOTES: `1 << 25` is a heuristic large number
         int last_head = 1 << 25;
-        #pragma unroll
+        // #pragma unroll
         for (int token_idx_tail = token_end_idx - 1; token_idx_tail >= token_start_idx; token_idx_tail -= 32) {
             int token_idx = token_idx_tail - lane_id, expected_head = 0;
             auto current_head = (token_idx >= token_start_idx) ? __ldg(send_head + token_idx * kNumRanks + rank_id) : -1;
@@ -738,7 +765,7 @@ __global__ void __launch_bounds__(kNumThreads, 1) combine(dtype_t* recv_x,
     auto recv_int4 = reinterpret_cast<int4*>(recv_x);
 
     // TMA stuffs
-#ifndef DISABLE_SM90_FEATURES
+#if !defined(DISABLE_SM90_FEATURES) && !USE_MUSA
     extern __shared__ __align__(1024) uint8_t smem_buffer[];
     auto tma_buffer = smem_buffer + (thread_id / 32) * kNumTMABytesPerWarp;
 #endif
@@ -754,7 +781,14 @@ __global__ void __launch_bounds__(kNumThreads, 1) combine(dtype_t* recv_x,
         const auto send_rank_id = (responsible_channel + send_warp_id) % kNumRanks;
         const auto send_warp_id_in_rank = send_warp_id / kNumRanks;
         EP_STATIC_ASSERT(num_send_warps * 32 == kNumThreads, "Invalid warp count");
-
+#if USE_MUSA
+        __musa::async_barrier bars[kNumRanks];
+        for (int i = 0; i < kNumRanks; ++i) {
+          bars[i] = __musa::async_barrier(i+1);
+          bars[i].init_arrival(num_threads_per_rank / 32);
+        }
+        __syncthreads_lm();
+#endif
         // Calculate pointers by the specific layout
         auto ptr = reinterpret_cast<void*>(static_cast<int8_t*>(buffer_ptrs[send_rank_id]));
         auto num_channels_total = num_channels * kNumRanks;
@@ -798,18 +832,19 @@ __global__ void __launch_bounds__(kNumThreads, 1) combine(dtype_t* recv_x,
                     int num_used_slots = current_channel_tail_idx - ld_volatile_global(channel_head_idx.buffer());
                     if (num_recv_buffer_tokens - num_used_slots >= num_round_tokens)
                         break;
-
+#ifdef ENABLE_TIMEOUT_CHECK
                     // Rare cases to loop again
                     if (clock64() - start_time > LEGACY_NUM_TIMEOUT_CYCLES) {
                         printf("DeepEP timeout for combine senders, rank %d, responsible_channel = %d\n", rank, responsible_channel);
                         trap();
                     }
+#endif
                 }
             }
             __syncwarp();
 
             // Send by chunk
-            #pragma unroll
+            // #pragma unroll
             for (int i = send_warp_id_in_rank; i < num_round_tokens; i += num_send_warps_per_rank) {
                 // Get an empty slot
                 int dst_slot_idx = (current_channel_tail_idx + i) % num_recv_buffer_tokens;
@@ -817,7 +852,7 @@ __global__ void __launch_bounds__(kNumThreads, 1) combine(dtype_t* recv_x,
                 // Copy data
                 auto shifted_x_buffers = channel_x_buffers.buffer() + dst_slot_idx * hidden_int4;
                 auto shifted_x = x_int4 + (token_idx + i) * hidden_int4;
-                UNROLLED_WARP_COPY(4, lane_id, hidden_int4, shifted_x_buffers, shifted_x, ld_nc_global, st_na_global);
+                UNROLLED_WARP_COPY(1, lane_id, hidden_int4, shifted_x_buffers, shifted_x, ld_nc_global, st_volatile_global);
 
                 // Send source index
                 if (elect_one_sync())
@@ -832,7 +867,12 @@ __global__ void __launch_bounds__(kNumThreads, 1) combine(dtype_t* recv_x,
             current_channel_tail_idx += num_round_tokens;
 
             // Move tail index
+#if USE_MUSA
+            unsigned phase_id = bars[send_rank_id].arrive();
+            bars[send_rank_id].wait(phase_id);
+#else
             asm volatile("bar.sync %0, %1;" ::"r"(send_rank_id), "r"(num_threads_per_rank));
+#endif
             if (send_warp_id_in_rank == 0 and elect_one_sync())
                 st_release_sys_global(channel_tail_idx.buffer(), current_channel_tail_idx);
         }
@@ -846,15 +886,19 @@ __global__ void __launch_bounds__(kNumThreads, 1) combine(dtype_t* recv_x,
 
         // Shared head, tail and retired flags for receiver warps
         __shared__ volatile int warp_channel_head_idx[num_recv_warps][kNumRanks];
-        __shared__ volatile int channel_tail_idx[kNumRanks];
+        __shared__ volatile int channel_tail_idx[32];
         __shared__ volatile bool warp_retired[num_recv_warps];
         if (thread_id < num_recv_warps)
             warp_retired[thread_id] = false;
         if (lane_id < kNumRanks)
             warp_channel_head_idx[recv_warp_id][lane_id] = 0;
-        if (thread_id < kNumRanks)
+        if (thread_id < 32)
             channel_tail_idx[thread_id] = 0;
+#if USE_MUSA
+        __syncthreads_lm();
+#else
         asm volatile("bar.sync 0, %0;" ::"r"(kNumThreads));
+#endif
 
         if (thread_id < 32) {
             int* channel_head_idx_ptr = static_cast<int*>(buffer_ptrs[rank]) + responsible_channel * kNumRanks + lane_id;
@@ -865,7 +909,7 @@ __global__ void __launch_bounds__(kNumThreads, 1) combine(dtype_t* recv_x,
             while (lane_id < kNumRanks) {
                 // Check retired
                 bool retired = true;
-                #pragma unroll
+                // #pragma unroll
                 for (int i = 1; i < num_recv_warps; ++i)
                     retired = retired and warp_retired[i];
                 if (retired)
@@ -876,7 +920,7 @@ __global__ void __launch_bounds__(kNumThreads, 1) combine(dtype_t* recv_x,
 
                 // Update minimum head
                 int min_head = std::numeric_limits<int>::max();
-                #pragma unroll
+                // #pragma unroll
                 for (int i = 1; i < num_recv_warps; ++i)
                     if (not warp_retired[i])
                         min_head = min(min_head, warp_channel_head_idx[i][lane_id]);
@@ -924,6 +968,7 @@ __global__ void __launch_bounds__(kNumThreads, 1) combine(dtype_t* recv_x,
 
                 auto start_time = clock64();
                 while (__any_sync(0xffffffff, channel_tail_idx[lane_id] <= expected_head and expected_head >= 0)) {
+#ifdef ENABLE_TIMEOUT_CHECK
                     // Timeout check
                     if (clock64() - start_time > LEGACY_NUM_TIMEOUT_CYCLES) {
                         printf("DeepEP timeout for combine receivers, rank %d, responsible_channel = %d, expect = %d\n",
@@ -932,22 +977,20 @@ __global__ void __launch_bounds__(kNumThreads, 1) combine(dtype_t* recv_x,
                                expected_head);
                         trap();
                     }
+#endif
                 }
                 __syncwarp();
 
                 // Broadcast current heads
-                int num_topk_ranks = 0, topk_ranks[kNumRanks], slot_indices[kNumRanks];
+                int slot_indices[kNumRanks];
                 #pragma unroll
                 for (int i = 0; i < kNumRanks; ++i) {
                     auto expected_head_i = __shfl_sync(0xffffffff, expected_head, i);
-                    if (expected_head_i >= 0) {
-                        slot_indices[num_topk_ranks] = expected_head_i % num_recv_buffer_tokens;
-                        topk_ranks[num_topk_ranks++] = i;
-                    }
+                    slot_indices[i] = (expected_head_i >= 0) ? expected_head_i % num_recv_buffer_tokens : -1;
                 }
 
                 // Wait shared memory release
-#ifndef DISABLE_SM90_FEATURES
+#if !defined(DISABLE_SM90_FEATURES) && !USE_MUSA
                 tma_store_wait<0>();
                 __syncwarp();
 #endif
@@ -955,7 +998,7 @@ __global__ void __launch_bounds__(kNumThreads, 1) combine(dtype_t* recv_x,
                 // Reduce data with pipeline
                 constexpr int kNumStages = 8;
                 EP_STATIC_ASSERT(kNumStages * 32 * sizeof(int4) <= kNumTMABytesPerWarp, "Invalid count");
-                #pragma unroll
+                // #pragma unroll
                 for (int i = lane_id; i < hidden_int4; i += 32) {
                     // Read bias
                     // TODO: make it as a template
@@ -963,12 +1006,6 @@ __global__ void __launch_bounds__(kNumThreads, 1) combine(dtype_t* recv_x,
                         bias_0_int4 != nullptr ? __ldg(bias_0_int4 + token_idx * hidden_int4 + i) : make_int4(0, 0, 0, 0);
                     int4 bias_1_value_int4 =
                         bias_1_int4 != nullptr ? __ldg(bias_1_int4 + token_idx * hidden_int4 + i) : make_int4(0, 0, 0, 0);
-
-                    // Read buffers
-                    int4 recv_value_int4[kNumRanks];
-                    #pragma unroll
-                    for (int j = 0; j < num_topk_ranks; ++j)
-                        recv_value_int4[j] = ld_nc_global(channel_x_buffers[topk_ranks[j]].buffer() + slot_indices[j] * hidden_int4 + i);
 
                     // Reduce bias
                     float values[kDtypePerInt4];
@@ -980,11 +1017,14 @@ __global__ void __launch_bounds__(kNumThreads, 1) combine(dtype_t* recv_x,
 
                     // Reduce all-to-all results
                     #pragma unroll
-                    for (int j = 0; j < num_topk_ranks; ++j) {
-                        auto recv_value_dtypes = reinterpret_cast<const dtype_t*>(&recv_value_int4[j]);
-                        #pragma unroll
-                        for (int k = 0; k < kDtypePerInt4; ++k)
-                            values[k] += static_cast<float>(recv_value_dtypes[k]);
+                    for (int j = 0; j < kNumRanks; ++j) {
+                        if (slot_indices[j] != -1) {
+                            int4 recv_value_int4 = ld_nc_global(channel_x_buffers[j].buffer() + slot_indices[j] * hidden_int4 + i);
+                            auto recv_value_dtypes = reinterpret_cast<const dtype_t*>(&recv_value_int4);
+                            #pragma unroll
+                            for (int k = 0; k < kDtypePerInt4; ++k)
+                                values[k] += static_cast<float>(recv_value_dtypes[k]);
+                        }
                     }
 
                     // Cast back to `dtype_t`
@@ -994,7 +1034,7 @@ __global__ void __launch_bounds__(kNumThreads, 1) combine(dtype_t* recv_x,
                     for (int j = 0; j < kDtypePerInt4; ++j)
                         out_dtypes[j] = static_cast<dtype_t>(values[j]);
 
-#ifndef DISABLE_SM90_FEATURES
+#if !defined(DISABLE_SM90_FEATURES) && !USE_MUSA
                     if (i < hidden_int4_aligned) {
                         // Wait TMA arrival
                         tma_store_wait<kNumStages - 1>();
@@ -1018,7 +1058,7 @@ __global__ void __launch_bounds__(kNumThreads, 1) combine(dtype_t* recv_x,
                     } else {
 #endif
                         recv_int4[token_idx * hidden_int4 + i] = out_int4;
-#ifndef DISABLE_SM90_FEATURES
+#if !defined(DISABLE_SM90_FEATURES) && !USE_MUSA
                     }
 #endif
                 }
@@ -1027,8 +1067,9 @@ __global__ void __launch_bounds__(kNumThreads, 1) combine(dtype_t* recv_x,
                 if (lane_id < num_topk) {
                     float value = 0;
                     #pragma unroll
-                    for (int i = 0; i < num_topk_ranks; ++i)
-                        value += ld_nc_global(channel_topk_weights_buffers[topk_ranks[i]].buffer() + slot_indices[i] * num_topk + lane_id);
+                    for (int i = 0; i < kNumRanks; ++i) {
+                        value += (slot_indices[i] != -1) ? ld_nc_global(channel_topk_weights_buffers[i].buffer() + slot_indices[i] * num_topk + lane_id) : 0;
+                    }
                     recv_topk_weights[token_idx * num_topk + lane_id] = value;
                 }
 
@@ -1067,9 +1108,9 @@ void combine(cudaDataType_t type,
              int num_sms,
              int num_max_send_tokens,
              int num_recv_buffer_tokens) {
-    constexpr int kNumThreads = 768;
+    constexpr int kNumThreads = 512;
     constexpr int kNumTMABytesPerWarp = 4096;
-#ifndef DISABLE_SM90_FEATURES
+#if !defined(DISABLE_SM90_FEATURES) && !USE_MUSA
     constexpr int smem_size = kNumTMABytesPerWarp * (kNumThreads / 32);
 #endif
 

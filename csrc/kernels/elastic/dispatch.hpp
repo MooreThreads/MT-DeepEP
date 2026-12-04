@@ -27,6 +27,7 @@ public:
         int num_experts, num_topk, expert_alignment;
         int num_qps;
         int64_t num_timeout_cycles;
+        bool batch_gin;
 
         // Parameters
         void* x; sf_pack_t* sf; topk_idx_t* topk_idx; float* topk_weights;
@@ -48,11 +49,21 @@ public:
         jit::LaunchArgs launch_args;
     };
 
+    static int get_scaleout_update_interval(const Args& args) {
+        if (args.num_tokens == 0 or args.num_scaleout_ranks <= 1)
+            return 1;
+
+        const int64_t num_channels = static_cast<int64_t>(args.launch_args.grid_dim.first) * args.num_scaleout_warps;
+        EP_HOST_ASSERT(num_channels > 0);
+        const int effective_topk = std::min(args.num_topk, args.num_scaleout_ranks);
+        return static_cast<int64_t>(args.num_tokens) * effective_topk <= num_channels * args.num_scaleout_ranks ? 1 : 12;
+    }
+
     static std::string generate_impl(const Args& args) {
         std::string header_name, func_name;
         if (args.num_scaleout_ranks == 1) {
             header_name = "dispatch";
-            func_name = fmt::format("dispatch_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>",
+            func_name = fmt::format("dispatch_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>",
                 args.is_scaleup_nvlink,
                 args.do_cpu_sync,
                 args.reuse_slot_indices,
@@ -62,10 +73,10 @@ public:
                 args.num_hidden_bytes, args.num_sf_packs,
                 args.num_max_tokens_per_rank,
                 args.num_experts, args.num_topk, args.expert_alignment,
-                args.num_qps, args.num_timeout_cycles);
+                args.num_qps, args.num_timeout_cycles, args.batch_gin);
         } else {
             header_name = "hybrid_dispatch";
-            func_name = fmt::format("hybrid_dispatch_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>",
+            func_name = fmt::format("hybrid_dispatch_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>",
                 args.do_cpu_sync,
                 args.reuse_slot_indices,
                 args.launch_args.grid_dim.first,
@@ -74,7 +85,8 @@ public:
                 args.num_hidden_bytes, args.num_sf_packs,
                 args.num_max_tokens_per_rank,
                 args.num_experts, args.num_topk, args.expert_alignment,
-                args.num_qps, args.num_timeout_cycles);
+                args.num_qps, args.num_timeout_cycles,
+                get_scaleout_update_interval(args));
         }
 
         return fmt::format(R"(
@@ -134,8 +146,9 @@ static int get_num_notify_smem_bytes(const int& num_ranks, const int& num_expert
 }
 
 static layout::TokenLayout get_dispatch_token_layout(
-    const int& hidden, const int& elem_size, const int& num_sf_packs, const int& num_topk) {
-    return layout::TokenLayout(hidden * elem_size, num_sf_packs * sizeof(sf_pack_t), num_topk, true);
+    const int& hidden, const int& elem_size, const int& num_sf_packs, const int& num_topk,
+    const int& num_scaleout_ranks = 1) {
+    return layout::TokenLayout(hidden * elem_size, num_sf_packs * sizeof(sf_pack_t), num_topk, true, nullptr, num_scaleout_ranks > 1);
 }
 
 static void launch_dispatch(void* x, void* sf,
@@ -152,7 +165,7 @@ static void launch_dispatch(void* x, void* sf,
                             const int& num_sf_packs, const int& sf_token_stride, const int& sf_hidden_stride,
                             const int& num_experts, const int& num_topk, const int& expert_alignment,
                             const jit::NoRefPtr& nccl_dev_comm, const ncclWindow_t& nccl_window,
-                            void* buffer,
+                            void* buffer, const int64_t& num_gpu_buffer_bytes,
                             void* workspace, void* mapped_host_workspace,
                             const int& scaleout_rank_idx, const int& scaleup_rank_idx,
                             const int& num_scaleout_ranks, const int& num_scaleup_ranks,
@@ -181,10 +194,17 @@ static void launch_dispatch(void* x, void* sf,
     int num_dispatch_warps = 0;
     int num_scaleout_warps = 0, num_forward_warps = 0;
     int num_threads = 0;
+    bool batch_gin = false;
 
     // Maximize shared memory utilization
     if (num_scaleout_ranks == 1) {
         const auto token_layout = get_dispatch_token_layout(hidden, elem_size, num_sf_packs, num_topk);
+#if defined(MUSART_VERSION)
+        constexpr int kMinBatchGINTokens = 1024;
+        batch_gin = not is_scaleup_nvlink and num_tokens >= kMinBatchGINTokens and
+            2ll * num_ranks * num_max_tokens_per_rank * token_layout.get_num_bytes<false>() <= num_gpu_buffer_bytes and
+            get_env<int>(num_sf_packs > 0 ? "EP_FULLGIN_BATCH_FP8" : "EP_FULLGIN_BATCH_BF16", 1) == 1;
+#endif
         num_dispatch_warps = std::min<int>(
             (num_smem_bytes - num_notify_smem_bytes) / token_layout.get_num_bytes<true>(), 32 - num_notify_warps);
         num_threads = (num_notify_warps + num_dispatch_warps) * 32;
@@ -208,6 +228,7 @@ static void launch_dispatch(void* x, void* sf,
         .num_max_tokens_per_rank = num_max_tokens_per_rank,
         .num_experts = num_experts, .num_topk = num_topk, .expert_alignment = expert_alignment,
         .num_qps = num_qps, .num_timeout_cycles = num_timeout_cycles,
+        .batch_gin = batch_gin,
         .x = x, .sf = static_cast<sf_pack_t*>(sf), .topk_idx = topk_idx, .topk_weights = topk_weights,
         .copied_topk_idx = copied_topk_idx,
         .cumulative_local_expert_recv_stats = cumulative_local_expert_recv_stats,
@@ -223,7 +244,10 @@ static void launch_dispatch(void* x, void* sf,
         .workspace = workspace, .mapped_host_workspace = mapped_host_workspace,
         .scaleout_rank_idx = scaleout_rank_idx, .scaleup_rank_idx = scaleup_rank_idx,
         // NOTES: make cluster dim 2 to overlap with clustered computation kernels
-        .launch_args = jit::LaunchArgs(num_sms, num_threads, num_smem_bytes, 2 - (num_sms % 2), true)};
+        .launch_args = jit::LaunchArgs(num_sms, num_threads,
+                                       num_scaleout_ranks > 1 ? num_smem_bytes : 0,
+                                       2 - (num_sms % 2), true)
+    };
     const auto code = DispatchRuntime::generate(args);
     const auto runtime = jit::compiler->build("dispatch", code);
     DispatchRuntime::launch(runtime, args, stream);
@@ -310,7 +334,7 @@ static void launch_dispatch_copy_epilogue(void* buffer, void* workspace,
                                           const bool& do_zero_padding,
                                           const at::cuda::CUDAStream& stream) {
     // Maximize shared memory utilization
-    const auto token_layout = layout::TokenLayout(num_hidden_bytes, num_sf_packs * sizeof(sf_pack_t), num_topk, true);
+    const auto token_layout = layout::TokenLayout(num_hidden_bytes, num_sf_packs * sizeof(sf_pack_t), num_topk, true, nullptr, num_scaleout_ranks > 1);
     const auto num_warps = std::min(num_smem_bytes / token_layout.get_num_bytes<true>(), 32);
     const auto num_threads = num_warps * 32;
 
@@ -333,7 +357,10 @@ static void launch_dispatch_copy_epilogue(void* buffer, void* workspace,
         .num_recv_tokens = num_recv_tokens,
         .recv_sf_token_stride = recv_sf_token_stride, .recv_sf_hidden_stride = recv_sf_hidden_stride,
         .scaleout_rank_idx = scaleout_rank_idx, .scaleup_rank_idx = scaleup_rank_idx,
-        .launch_args = jit::LaunchArgs(num_sms, num_threads, num_smem_bytes, 1, false, true)};
+        .launch_args = jit::LaunchArgs(num_sms, num_threads,
+                                       num_scaleout_ranks > 1 ? num_smem_bytes : 0,
+                                       1, false, true)
+    };
     const auto code = DispatchCopyEpilogueRuntime::generate(args);
     const auto runtime = jit::compiler->build("dispatch_copy_epilogue", code);
     DispatchCopyEpilogueRuntime::launch(runtime, args, stream);

@@ -9,12 +9,13 @@ namespace deep_ep::elastic {
 template <int kNumRDMAPeers, int kNumThreads>
 __global__ void __launch_bounds__(kNumThreads, 1)
 engram_fetch_wait_impl(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t nccl_window,
-                       ncclGinRequest_t* last_gin_requests) {
+                       void* window_base, ncclGinRequest_t* last_gin_requests) {
     const auto qp_idx = static_cast<int>(blockIdx.x);
     const auto thread_idx = static_cast<int>(threadIdx.x);
 
     // Gin handle
-    const auto gin = handle::NCCLGin(nccl_dev_comm, nccl_window, qp_idx, NCCL_GIN_RESOURCE_SHARING_CTA);
+    const auto gin = handle::NCCLGin(nccl_dev_comm, nccl_window, qp_idx,
+                                     NCCL_GIN_RESOURCE_SHARING_CTA, window_base);
 
     // Wait for all RDMA gets to complete
     for (int i = thread_idx; i < kNumRDMAPeers; i += kNumThreads) {

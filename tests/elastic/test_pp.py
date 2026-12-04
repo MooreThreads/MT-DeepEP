@@ -2,7 +2,7 @@ import argparse
 import math
 import os
 import random
-import torch
+import torch, torch_musa
 import torch.distributed as dist
 
 import deep_ep
@@ -28,7 +28,8 @@ def generate_stress_ops(rank_idx: int, num_ranks: int, num_sends: int, shape: tu
         sorted_send = sorted(send_times[(src_rank_idx, dst_rank_idx)])
         sorted_recv = sorted(recv_times[(src_rank_idx, dst_rank_idx)])
         for i in range(n):
-            tensor = torch.randn(shape, dtype=torch.bfloat16, device='cuda')
+            # If MP counts differ across ranks, set TORCH_RNG_ALIGN=V100 on all ranks before launch so the same seed produces identical inputs.
+            tensor = torch.randn(shape, dtype=torch.bfloat16, device='musa')
             if src_rank_idx == rank_idx:
                 ops.append(('send', sorted_send[i], dst_rank_idx, i, tensor))
             if dst_rank_idx == rank_idx:
@@ -76,7 +77,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                 assert torch.equal(result, tensor), \
                     f'Rank {rank_idx}: mismatch at op {j}'
             if timestamp > prev:
-                torch.cuda._sleep(int((timestamp - prev) / 10 ** 8 * args.num_sleep_cycles))
+                torch.musa._sleep(int((timestamp - prev) / 10 ** 8 * args.num_sleep_cycles))
             prev = timestamp
     dist_print(' > All stress tests passed', once_in_node=True)
     dist_print(once_in_node=True)
@@ -91,15 +92,15 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
 
     for hide_rdma_latency in (True, False):
         for num_concurrent in (1, 2, 3):
-            send_tensors = [torch.randn(shape, dtype=torch.bfloat16, device='cuda') for _ in range(num_concurrent)]
-            recv_tensors = [torch.empty(shape, dtype=torch.bfloat16, device='cuda') for _ in range(num_concurrent)]
+            send_tensors = [torch.randn(shape, dtype=torch.bfloat16, device='musa') for _ in range(num_concurrent)]
+            recv_tensors = [torch.empty(shape, dtype=torch.bfloat16, device='musa') for _ in range(num_concurrent)]
 
             def loop(_hide_rdma_latency=hide_rdma_latency):
-                torch.zeros((131072, 32768), dtype=torch.int, device='cuda')
+                torch.zeros((131072, 32768), dtype=torch.int, device='musa')
                 for t in send_tensors:
                     buffer.pp_send(t, (rank_idx + 1) % num_ranks)
                 if _hide_rdma_latency:
-                    torch.cuda._sleep(num_approx_rdma_cycles * num_concurrent)
+                    torch.musa._sleep(num_approx_rdma_cycles * num_concurrent)
                 for t in recv_tensors:
                     buffer.pp_recv(t, (rank_idx - 1) % num_ranks)
 

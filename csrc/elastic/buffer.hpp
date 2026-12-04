@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#include <cstdint>
 #include <memory>
 #include <numeric>
 #include <vector>
@@ -61,8 +62,64 @@ class ElasticBuffer {
     // Some Engram storage settings
     int num_engram_entries = 0, engram_hidden = 0;
     std::optional<torch::Tensor> engram_sf;
+    std::shared_ptr<symmetric::SymmetricMemory> sf_memory;
+    ncclWindow_t sf_window = nullptr;
+    void* sf_window_ptr = nullptr;
+    int num_sf_shards = 0;
+    bool sf_window_registered = false;
+    // Hot rows kept in HBM. Keys are zero when the slot is empty. A write
+    // drops the keys because the table bytes have changed.
+    mutable torch::Tensor hot_keys;
+    mutable torch::Tensor hot_rows;
+    mutable int hot_capacity = 0;
+    mutable int hot_hidden_bytes = 0;
+
+    static int engram_dedup_mask(const int n) {
+        int capacity = 2;
+        const int need = n > 1 ? n * 2 : 2;
+        while (capacity < need)
+            capacity <<= 1;
+        return capacity - 1;
+    }
+
+    void ensure_hot_cache(const int hidden_bytes) const {
+        int capacity = 65536;
+        while (capacity > 1024 and static_cast<int64_t>(capacity) * hidden_bytes > (64ll << 20))
+            capacity >>= 1;
+        if (hot_hidden_bytes == hidden_bytes and hot_capacity == capacity and hot_keys.defined())
+            return;
+        hot_capacity = capacity;
+        hot_hidden_bytes = hidden_bytes;
+        const auto device = torch::TensorOptions().device(torch::kCUDA);
+        hot_keys = torch::zeros({capacity}, device.dtype(torch::kInt64));
+        hot_rows = torch::empty({static_cast<int64_t>(capacity) * hidden_bytes}, device.dtype(torch::kUInt8));
+    }
+
+    void invalidate_hot_cache() const {
+        if (hot_keys.defined())
+            hot_keys.zero_();
+    }
+
+    void dedup_engram_indices(const int* indices, int* rep, const int n,
+                              const at::cuda::CUDAStream& stream) const {
+        const int mask = engram_dedup_mask(n);
+        auto table = torch::zeros({mask + 1}, torch::TensorOptions().dtype(torch::kInt64).device(torch::kCUDA));
+        launch_engram_plan(0, indices, rep, reinterpret_cast<unsigned long long*>(table.data_ptr<int64_t>()),
+                           nullptr, nullptr, nullptr, n, 0, mask, 0, stream);
+    }
+
+    void finish_engram_rows(const int layer, const int* indices, int* rep, char* hit, void* fetched,
+                            const int n, const int hidden_bytes, const at::cuda::CUDAStream& stream) const {
+        launch_engram_plan(2, indices, rep,
+                           reinterpret_cast<unsigned long long*>(hot_keys.data_ptr<int64_t>()),
+                           hit, hot_rows.data_ptr(), fetched,
+                           n, hidden_bytes, hot_capacity - 1, layer, stream);
+        launch_engram_plan(1, indices, rep, nullptr, nullptr, nullptr, fetched,
+                           n, hidden_bytes, 0, layer, stream);
+    }
 
     // PP settings
+    static constexpr int kPPDefaultNumSMs = 16;
     int prev_rank_idx = 0, next_rank_idx = 0;
     int64_t num_max_pp_tensor_bytes = 0;
     int num_max_pp_inflight_tensors = 0;
@@ -110,7 +167,7 @@ public:
         const auto num_sym_bytes = num_workspace_bytes + num_buffer_bytes;
         this->nccl_context = std::make_shared<nccl::NCCLSymmetricMemoryContext>(
             nccl_comm, cpu_comm, num_ranks, rank_idx,
-            num_sym_bytes, num_cpu_buffer_bytes,
+            num_sym_bytes, num_cpu_buffer_bytes, num_workspace_bytes,
             allow_hybrid_mode, sl_idx, num_allocated_qps);
 
         // Verify the symmetric memory layout matches our expectations
@@ -121,12 +178,15 @@ public:
         this->num_cpu_timeout_secs = num_cpu_timeout_secs;
         this->num_gpu_timeout_cycles = static_cast<int64_t>(num_gpu_timeout_secs);
         this->num_gpu_timeout_cycles *= jit::device_runtime->get_clock_rate();
+        EP_HOST_ASSERT(this->num_gpu_timeout_cycles > 0);
 
         // Assign workspaces and buffers
         workspace = this->nccl_context->mapped_window_ptr;
         workspace_layout_wo_expert = std::make_shared<layout::WorkspaceLayout>(
             workspace, nccl_context->num_scaleout_ranks, nccl_context->num_scaleup_ranks, 0);
-        buffer = static_cast<uint8_t*>(workspace) + num_workspace_bytes;
+        buffer =  nccl_context->engram_only
+            ? nccl_context->data_window_ptr
+            : static_cast<uint8_t*>(workspace) + num_workspace_bytes;
         CUDA_RUNTIME_CHECK(cudaMemset(workspace, 0, num_workspace_bytes));
 
         // Allocate host workspaces
@@ -157,6 +217,14 @@ public:
 
         // Deallocate host workspaces
         CUDA_RUNTIME_CHECK(cudaFreeHost(host_workspace));
+
+        if (sf_window_registered) {
+            NCCL_CHECK(ncclCommWindowDeregister(nccl_context->comm, sf_window));
+            sf_window_registered = false;
+            sf_window = nullptr;
+            sf_window_ptr = nullptr;
+            sf_memory.reset();
+        }
 
         // Destroy NCCL context
         nccl_context->finalize();
@@ -217,23 +285,67 @@ public:
         const auto [num_entries, hidden] = get_shape<2>(storage);
         EP_HOST_ASSERT(storage.scalar_type() == torch::kBFloat16 or
                        storage.scalar_type() == torch::kFloat8_e4m3fn);
-        EP_HOST_ASSERT(storage.is_cuda() and storage.is_contiguous());
+        EP_HOST_ASSERT(storage.is_musa() and storage.is_contiguous());
         num_engram_entries = num_entries, engram_hidden = hidden;
+        ensure_hot_cache(hidden * static_cast<int>(storage.element_size()));
+        invalidate_hot_cache();
 
         // Store globally-replicated FP8 scaling factors for local gather during fetch.
         if (sf.has_value())
-            EP_HOST_ASSERT(sf->dim() == 2 and sf->is_cuda() and sf->is_contiguous() and
+            EP_HOST_ASSERT(sf->dim() == 2 and sf->is_musa() and sf->is_contiguous() and
                            sf->element_size() == sizeof(sf_pack_t));
         engram_sf = sf;
+        if (sf.has_value()) {
+            const int shards = nccl_context->num_nvl_ranks;
+            EP_HOST_ASSERT(shards > 0 and nccl_context->num_ranks % shards == 0);
+            EP_HOST_ASSERT(sf->size(0) % shards == 0);
+            const auto shard_bytes = static_cast<int64_t>(sf->nbytes() / shards);
+            const auto alloc_bytes = math::align(shard_bytes, symmetric::kNumAlignmentBytes);
+            num_sf_shards = shards;
+            if (not sf_window_registered or sf_memory->num_bytes < alloc_bytes) {
+                if (sf_window_registered) {
+                    NCCL_CHECK(ncclCommWindowDeregister(nccl_context->comm, sf_window));
+                    sf_window_registered = false;
+                    sf_memory.reset();
+                }
+                sf_memory = symmetric::alloc(alloc_bytes, 0);
+                NCCL_CHECK(ncclCommWindowRegister(
+                    nccl_context->comm, sf_memory->ptr, sf_memory->num_bytes,
+                    &sf_window, NCCL_WIN_DEFAULT));
+                sf_window_registered = true;
+                NCCL_CHECK(ncclGetLsaDevicePointer(
+                    sf_window, 0, nccl_context->nvl_rank_idx, &sf_window_ptr));
+                EP_HOST_ASSERT(sf_window_ptr != nullptr);
+            }
+            CUDA_RUNTIME_CHECK(cudaMemcpyAsync(
+                sf_window_ptr,
+                math::advance_ptr(sf->data_ptr(), nccl_context->nvl_rank_idx * shard_bytes),
+                shard_bytes, cudaMemcpyDeviceToDevice, compute_stream));
+            CUDA_RUNTIME_CHECK(cudaStreamSynchronize(compute_stream));
+        }
 
         // Write storage to CPU segment at back of buffer
         EP_HOST_ASSERT(storage.nbytes() <= num_cpu_buffer_bytes and "Engram storage exceeds CPU buffer size");
         const auto cpu_write_offset = allow_hybrid_mode
             ? static_cast<int64_t>(nccl_context->scaleup_rank_idx) * num_cpu_buffer_bytes : 0;
+#if defined(MUSART_VERSION)
+        EP_HOST_ASSERT(nccl_context->host_storage_ptr != nullptr);
+        auto* host_dst = math::advance_ptr(nccl_context->host_storage_ptr, cpu_write_offset);
+        void* staging = nullptr;
+        CUDA_RUNTIME_CHECK(cudaMallocHost(&staging, storage.nbytes()));
+        CUDA_RUNTIME_CHECK(cudaMemcpyAsync(
+            staging,
+            storage.data_ptr(), storage.nbytes(),
+            cudaMemcpyDeviceToHost, compute_stream));
+        CUDA_RUNTIME_CHECK(cudaStreamSynchronize(compute_stream));
+        std::memcpy(host_dst, staging, storage.nbytes());
+        CUDA_RUNTIME_CHECK(cudaFreeHost(staging));
+#else
         CUDA_RUNTIME_CHECK(cudaMemcpyAsync(
             math::advance_ptr(buffer, num_gpu_buffer_bytes + cpu_write_offset),
             storage.data_ptr(), storage.nbytes(),
             cudaMemcpyDeviceToDevice, compute_stream));
+#endif
 
         // Ensure data is visible for all ranks
         barrier(false, true);
@@ -246,7 +358,7 @@ public:
         const int elem_size = use_fp8 ? sizeof(__nv_fp8_e4m3) : sizeof(nv_bfloat16);
         const auto [num_tokens, num_entries_per_token] = get_shape<2>(indices);
         EP_HOST_ASSERT(indices.scalar_type() == torch::kInt);
-        EP_HOST_ASSERT(indices.is_cuda() and indices.is_contiguous());
+        EP_HOST_ASSERT(indices.is_musa() and indices.is_contiguous());
         EP_HOST_ASSERT(num_tokens * num_entries_per_token * engram_hidden * elem_size <= num_gpu_buffer_bytes);
 
         // Calculate a QP count
@@ -278,6 +390,15 @@ public:
             sf_table_ptr = engram_sf->data_ptr();
             fetched_sf_ptr = fetched_sf->data_ptr();
         }
+        ncclWindow_t launch_sf_window = nccl_context->window;
+        void* launch_sf_base = nccl_context->mapped_window_ptr;
+        int launch_sf_shards = 1;
+        if (use_fp8) {
+            EP_HOST_ASSERT(sf_window_registered and sf_window_ptr != nullptr and num_sf_shards > 0);
+            launch_sf_window = sf_window;
+            launch_sf_base = sf_window_ptr;
+            launch_sf_shards = num_sf_shards;
+        }
 
         // Last issued Gin requests
         const auto num_gin_ranks = allow_hybrid_mode
@@ -288,18 +409,32 @@ public:
             torch::TensorOptions().dtype(torch::kByte).device(torch::kCUDA)
         );
 
+        const int num_fetch = num_tokens * num_entries_per_token;
+        const int hidden_bytes = engram_hidden * elem_size;
+        ensure_hot_cache(hidden_bytes);
+        const auto plan_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+        const auto plan_u8 = torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA);
+        const auto rep = torch::empty({num_fetch}, plan_i32);
+        const auto hit = torch::zeros({num_fetch}, plan_u8);
+        dedup_engram_indices(indices.data_ptr<int>(), rep.data_ptr<int>(), num_fetch, at::cuda::getCurrentCUDAStream());
+
         // Launch the fetch kernel
         launch_engram_fetch(
-            nccl_context->dev_comm, nccl_context->window,
+            nccl_context->dev_comm, nccl_context->data_window,
+            nccl_context->data_window_ptr,
             math::advance_ptr(buffer, num_gpu_buffer_bytes),
             fetched.data_ptr(),
             indices.data_ptr<int>(),
             static_cast<ncclGinRequest_t*>(last_gin_requests.data_ptr()),
             sf_table_ptr, fetched_sf_ptr, sf_token_stride, sf_hidden_stride,
+            launch_sf_window, launch_sf_base, launch_sf_shards,
             num_engram_entries,
             engram_hidden, elem_size, num_sf_packs,
             num_entries_per_token,
             num_tokens,
+            rep.data_ptr<int>(), reinterpret_cast<char*>(hit.data_ptr()),
+            reinterpret_cast<const unsigned long long*>(hot_keys.data_ptr<int64_t>()),
+            hot_rows.data_ptr(), hot_capacity - 1,
             nccl_context->num_scaleout_ranks,
             nccl_context->num_scaleup_ranks,
             num_cpu_buffer_bytes,
@@ -313,13 +448,17 @@ public:
             launch_engram_fetch_wait(
                 static_cast<ncclGinRequest_t*>(last_gin_requests.data_ptr()),
                 nccl_context->dev_comm,
-                nccl_context->window,
+                nccl_context->data_window,
+                nccl_context->data_window_ptr,
                 nccl_context->num_scaleout_ranks,
                 nccl_context->num_scaleup_ranks,
                 num_qps,
                 allow_hybrid_mode,
                 at::cuda::getCurrentCUDAStream()
             );
+            finish_engram_rows(0, indices.data_ptr<int>(), rep.data_ptr<int>(),
+                               reinterpret_cast<char*>(hit.data_ptr()), fetched.data_ptr(),
+                               num_fetch, hidden_bytes, at::cuda::getCurrentCUDAStream());
             return {fetched, fetched_sf};
         };
     }
@@ -338,7 +477,7 @@ public:
 
     void pp_send(const torch::Tensor& x, const int& dst_rank_idx, const int& num_sms) const {
         EP_HOST_ASSERT(num_max_pp_tensor_bytes > 0 and num_max_pp_inflight_tensors > 0);
-        EP_HOST_ASSERT(x.is_cuda() and x.is_contiguous() and x.nbytes() <= num_max_pp_tensor_bytes);
+        EP_HOST_ASSERT(x.is_musa() and x.is_contiguous() and x.nbytes() <= num_max_pp_tensor_bytes);
         EP_HOST_ASSERT(dst_rank_idx == prev_rank_idx or dst_rank_idx == next_rank_idx);
 
         launch_pp_send(
@@ -348,7 +487,7 @@ public:
             nccl_context->rank_idx, dst_rank_idx, nccl_context->num_ranks,
             num_max_pp_tensor_bytes,
             num_max_pp_inflight_tensors,
-            num_sms == 0 ? jit::device_runtime->get_num_sms() : num_sms,
+            num_sms == 0 ? std::min(jit::device_runtime->get_num_sms(), kPPDefaultNumSMs) : num_sms,
             num_gpu_timeout_cycles,
             jit::device_runtime->get_num_smem_bytes(),
             at::cuda::getCurrentCUDAStream()
@@ -357,7 +496,7 @@ public:
 
     void pp_recv(const torch::Tensor& x, const int& src_rank_idx, const int& num_sms) const {
         EP_HOST_ASSERT(num_max_pp_tensor_bytes > 0 and num_max_pp_inflight_tensors > 0);
-        EP_HOST_ASSERT(x.is_cuda() and x.is_contiguous() and x.nbytes() <= num_max_pp_tensor_bytes);
+        EP_HOST_ASSERT(x.is_musa() and x.is_contiguous() and x.nbytes() <= num_max_pp_tensor_bytes);
         EP_HOST_ASSERT(src_rank_idx == prev_rank_idx or src_rank_idx == next_rank_idx);
 
         launch_pp_recv(
@@ -367,7 +506,7 @@ public:
             nccl_context->rank_idx, src_rank_idx, nccl_context->num_ranks,
             num_max_pp_tensor_bytes,
             num_max_pp_inflight_tensors,
-            num_sms == 0 ? jit::device_runtime->get_num_sms() : num_sms,
+            num_sms == 0 ? std::min(jit::device_runtime->get_num_sms(), kPPDefaultNumSMs) : num_sms,
             num_gpu_timeout_cycles,
             jit::device_runtime->get_num_smem_bytes(),
             at::cuda::getCurrentCUDAStream()
@@ -384,12 +523,26 @@ public:
         EP_HOST_ASSERT(num_max_session_bytes <= num_buffer_bytes);
         EP_HOST_ASSERT(new_num_max_agrs_per_session <= layout::WorkspaceLayout::kNumMaxInflightAGRS);
         EP_HOST_ASSERT(nccl_context->num_nvl_ranks == nccl_context->num_ranks);
+        EP_HOST_ASSERT(math::align<int64_t>(layout::WorkspaceLayout::get_num_bytes(), sizeof(int64_t)) +
+                       (layout::WorkspaceLayout::kNumMaxInflightAGRS + 1) * layout::WorkspaceLayout::kNumMaxRanks * sizeof(int64_t) <=
+                       math::align<int64_t>(layout::WorkspaceLayout::get_num_bytes(), symmetric::kNumAlignmentBytes));
         this->num_max_agrs_session_bytes = math::align<int64_t>(num_max_session_bytes, 32);
         this->num_max_agrs_per_session = new_num_max_agrs_per_session;
     }
 
+    int64_t* get_agrs_recv_signal_ptr(const int& slot, const int& rank_idx) const {
+        const auto metadata_offset = math::align<int64_t>(layout::WorkspaceLayout::get_num_bytes(), sizeof(int64_t));
+        return math::advance_ptr<int64_t>(workspace, metadata_offset +
+                                         (slot * layout::WorkspaceLayout::kNumMaxRanks + rank_idx) * sizeof(int64_t));
+    }
+
+    int64_t* get_agrs_session_signal_ptr(const int& rank_idx) const {
+        return get_agrs_recv_signal_ptr(layout::WorkspaceLayout::kNumMaxInflightAGRS, rank_idx);
+    }
+
     void create_agrs_session() {
         EP_HOST_ASSERT(not agrs_in_session);
+        EP_HOST_ASSERT(agrs_session_idx < INT32_MAX);
         agrs_in_session = true;
         agrs_buffer_offset = 0;
         agrs_buffer_slot_idx = 0;
@@ -410,9 +563,9 @@ public:
         std::vector<void*> wait_ptrs(nccl_context->num_ranks - 1);
         for (int i = 0; i < nccl_context->num_ranks - 1; ++ i) {
             const auto dst_rank_idx = (nccl_context->rank_idx + i + 1) % nccl_context->num_ranks;
-            write_ptrs[i] = static_cast<int*>(
-                nccl_context->get_sym_ptr(workspace_layout_wo_expert->get_agrs_session_signal_ptr(nccl_context->rank_idx), dst_rank_idx));
-            wait_ptrs[i] = workspace_layout_wo_expert->get_agrs_session_signal_ptr(dst_rank_idx);
+            write_ptrs[i] = static_cast<int64_t*>(
+                nccl_context->get_sym_ptr(get_agrs_session_signal_ptr(nccl_context->rank_idx), dst_rank_idx));
+            wait_ptrs[i] = get_agrs_session_signal_ptr(dst_rank_idx);
         }
         cuda_driver::batched_write_and_wait(comm_stream, write_ptrs, wait_ptrs, agrs_session_idx);
     }
@@ -466,33 +619,60 @@ public:
         std::vector<size_t> sizes(num_copies);
         std::vector<void*> dst_ptrs(num_copies), src_ptrs(num_copies);
         int count = 0;
-        for (int i = 0; i < nccl_context->num_ranks; ++ i) {
-            for (int j = 0; j < num_tensors; ++ j) {
-                const auto& x = tensors[j];
-                const auto dst_rank_idx = (nccl_context->rank_idx + i) % nccl_context->num_ranks;
-                void* src_ptr = x.data_ptr();
+#if defined(MUSART_VERSION)
+        std::vector<int> copy_batch_ends(num_tensors);
+        for (int tensor_idx = 0; tensor_idx < num_tensors; ++ tensor_idx) {
+            for (int peer_offset = 0; peer_offset < nccl_context->num_ranks; ++ peer_offset) {
+#else
+        for (int peer_offset = 0; peer_offset < nccl_context->num_ranks; ++ peer_offset) {
+            for (int tensor_idx = 0; tensor_idx < num_tensors; ++ tensor_idx) {
+#endif
+                const auto& tensor = tensors[tensor_idx];
+                const auto dst_rank_idx = (nccl_context->rank_idx + peer_offset) % nccl_context->num_ranks;
+                void* src_ptr = tensor.data_ptr();
                 void* dst_ptr =
-                    nccl_context->get_sym_ptr(math::advance_ptr(buffer, offset[j] + x.nbytes() * nccl_context->rank_idx), dst_rank_idx);
+                    nccl_context->get_sym_ptr(math::advance_ptr(buffer, offset[tensor_idx] + tensor.nbytes() * nccl_context->rank_idx), dst_rank_idx);
                 if (src_ptr != dst_ptr) {
                     src_ptrs[count] = src_ptr;
                     dst_ptrs[count] = dst_ptr;
-                    sizes[count] = x.nbytes();
+                    sizes[count] = tensor.nbytes();
                     count += 1;
                 }
             }
+#if defined(MUSART_VERSION)
+            copy_batch_ends[tensor_idx] = count;
+#endif
         }
         cudaMemcpyAttributes attrs = {
             .srcAccessOrder = cudaMemcpySrcAccessOrderStream,
             .flags = cudaMemcpyFlagPreferOverlapWithCompute
         };
-#if defined(CUDART_VERSION) and CUDART_VERSION >= 13000
+#if defined(MUSART_VERSION)
+        int batch_start = 0;
+        for (const auto batch_end: copy_batch_ends) {
+            if (batch_end > batch_start)
+#if MUSART_VERSION >= 60000
+                CUDA_RUNTIME_CHECK(cudaMemcpyBatchAsync(dst_ptrs.data() + batch_start, src_ptrs.data() + batch_start,
+                                                       sizes.data() + batch_start, batch_end - batch_start,
+                                                       attrs, comm_stream));
+#else
+            {
+                size_t fail_idx = 0;
+                CUDA_RUNTIME_CHECK(cudaMemcpyBatchAsync(dst_ptrs.data() + batch_start, src_ptrs.data() + batch_start,
+                                                      sizes.data() + batch_start, batch_end - batch_start,
+                                                      attrs, &fail_idx, comm_stream));
+            }
+#endif
+            batch_start = batch_end;
+        }
+#elif defined(CUDART_VERSION) and CUDART_VERSION >= 13000
         CUDA_RUNTIME_CHECK(cudaMemcpyBatchAsync(dst_ptrs.data(), src_ptrs.data(), sizes.data(), num_copies, attrs, comm_stream));
 #else
         CUDA_RUNTIME_CHECK(cudaMemcpyBatchAsync(dst_ptrs.data(), src_ptrs.data(), sizes.data(), num_copies, attrs, nullptr, comm_stream));
 #endif
 
         // Wait for data from other ranks
-        const int current_session = agrs_session_idx;
+        const int64_t current_session = agrs_session_idx;
         const int slot_idx = agrs_buffer_slot_idx;
         agrs_buffer_slot_idx += 1;
         std::vector<void*> write_ptrs(nccl_context->num_ranks - 1);
@@ -500,8 +680,8 @@ public:
         for (int i = 0; i < nccl_context->num_ranks - 1; ++ i) {
             const auto dst_rank_idx = (nccl_context->rank_idx + i + 1) % nccl_context->num_ranks;
             write_ptrs[i] = nccl_context->get_sym_ptr(
-                workspace_layout_wo_expert->get_agrs_recv_signal_ptr(slot_idx, nccl_context->rank_idx), dst_rank_idx);
-            wait_ptrs[i] = workspace_layout_wo_expert->get_agrs_recv_signal_ptr(slot_idx, dst_rank_idx);
+                get_agrs_recv_signal_ptr(slot_idx, nccl_context->rank_idx), dst_rank_idx);
+            wait_ptrs[i] = get_agrs_recv_signal_ptr(slot_idx, dst_rank_idx);
         }
         cuda_driver::batched_write_and_wait(comm_stream, write_ptrs, wait_ptrs, current_session);
 
@@ -589,7 +769,7 @@ public:
                                             const int& num_scaleout_ranks, const int& num_scaleup_ranks,
                                             const bool& is_scaleup_nvlink) {
         const auto num_ranks = num_scaleup_ranks * num_scaleout_ranks;
-        const auto token_layout = get_dispatch_token_layout(hidden, elem_size, num_sf_packs, num_topk);
+        const auto token_layout = get_dispatch_token_layout(hidden, elem_size, num_sf_packs, num_topk, num_scaleout_ranks);
 
         if (num_scaleout_ranks == 1) {
             // Direct dispatch
@@ -751,7 +931,7 @@ public:
         const auto [num_tokens, hidden] = get_shape<2>(x);
         const auto num_hidden_bytes = hidden * static_cast<int>(x.element_size());
         const auto num_local_experts = num_experts / nccl_context->num_ranks;
-        EP_HOST_ASSERT(x.is_cuda() and x.is_contiguous());
+        EP_HOST_ASSERT(x.is_musa() and x.is_contiguous());
         EP_HOST_ASSERT((x.size(1) * x.element_size()) % sizeof(int4) == 0);
         EP_HOST_ASSERT(num_tokens <= num_max_tokens_per_rank);
 
@@ -763,7 +943,7 @@ public:
             // SF must be FP32 or packed UE8M0x4
             const auto [num_tokens_, num_sf_packs_] = get_shape<2>(sf.value());
             EP_HOST_ASSERT(num_tokens == num_tokens_);
-            EP_HOST_ASSERT(sf->is_cuda());
+            EP_HOST_ASSERT(sf->is_musa());
             EP_HOST_ASSERT(sf->element_size() == sizeof(sf_pack_t));
             num_sf_packs = num_sf_packs_;
             sf_ptr = sf->data_ptr();
@@ -775,14 +955,14 @@ public:
         const auto [num_tokens_, num_topk] = get_shape<2>(topk_idx);
         EP_HOST_ASSERT(num_tokens == num_tokens_);
         EP_HOST_ASSERT(topk_idx.scalar_type() == c10::CppTypeToScalarType<topk_idx_t>::value);
-        EP_HOST_ASSERT(topk_idx.is_cuda() and topk_idx.is_contiguous());
+        EP_HOST_ASSERT(topk_idx.is_musa() and topk_idx.is_contiguous());
 
         // Weights are optional for training backward
         float* topk_weights_ptr = nullptr;
         if (topk_weights.has_value()) {
             const auto [num_tokens__, num_topk_] = get_shape<2>(topk_weights.value());
             EP_HOST_ASSERT(num_tokens == num_tokens__);
-            EP_HOST_ASSERT(topk_weights->is_cuda() and topk_weights->is_contiguous());
+            EP_HOST_ASSERT(topk_weights->is_musa() and topk_weights->is_contiguous());
             topk_weights_ptr = topk_weights->data_ptr<float>();
         }
 
@@ -790,7 +970,7 @@ public:
         int* cumulative_local_expert_recv_stats_ptr = nullptr;
         if (cumulative_local_expert_recv_stats.has_value()) {
             const auto [num_local_experts_] = get_shape<1>(cumulative_local_expert_recv_stats.value());
-            EP_HOST_ASSERT(cumulative_local_expert_recv_stats->is_cuda() and
+            EP_HOST_ASSERT(cumulative_local_expert_recv_stats->is_musa() and
                            cumulative_local_expert_recv_stats->is_contiguous());
             EP_HOST_ASSERT(num_local_experts == num_local_experts_);
             cumulative_local_expert_recv_stats_ptr = cumulative_local_expert_recv_stats->data_ptr<int>();
@@ -807,7 +987,7 @@ public:
         if (cached_mode) {
             const auto& [num_local_experts_] = get_shape<1>(psum_num_recv_tokens_per_expert);
             EP_HOST_ASSERT(num_local_experts == num_local_experts_);
-            EP_HOST_ASSERT(psum_num_recv_tokens_per_expert.is_cuda() and psum_num_recv_tokens_per_expert.is_contiguous());
+            EP_HOST_ASSERT(psum_num_recv_tokens_per_expert.is_musa() and psum_num_recv_tokens_per_expert.is_contiguous());
             EP_HOST_ASSERT(psum_num_recv_tokens_per_expert.scalar_type() == torch::kInt);
         } else {
             // NOTES: for expand mode, the input is exclusive prefix sum, while for non-expand, it is inclusive
@@ -822,7 +1002,7 @@ public:
         if (cached_mode) {
             const auto& [num_local_experts_] = get_shape<1>(num_unaligned_recv_tokens_per_expert);
             EP_HOST_ASSERT(num_local_experts == num_local_experts_);
-            EP_HOST_ASSERT(num_unaligned_recv_tokens_per_expert.is_cuda() and num_unaligned_recv_tokens_per_expert.is_contiguous());
+            EP_HOST_ASSERT(num_unaligned_recv_tokens_per_expert.is_musa() and num_unaligned_recv_tokens_per_expert.is_contiguous());
             EP_HOST_ASSERT(num_unaligned_recv_tokens_per_expert.scalar_type() == torch::kInt);
         } else {
             num_unaligned_recv_tokens_per_expert = torch::empty(
@@ -836,7 +1016,7 @@ public:
         if (cached_mode) {
             const auto [num_scaleup_ranks] = get_shape<1>(psum_num_recv_tokens_per_scaleup_rank);
             EP_HOST_ASSERT(num_scaleup_ranks == nccl_context->num_scaleup_ranks);
-            EP_HOST_ASSERT(psum_num_recv_tokens_per_scaleup_rank.is_cuda() and psum_num_recv_tokens_per_scaleup_rank.is_contiguous());
+            EP_HOST_ASSERT(psum_num_recv_tokens_per_scaleup_rank.is_musa() and psum_num_recv_tokens_per_scaleup_rank.is_contiguous());
             EP_HOST_ASSERT(psum_num_recv_tokens_per_scaleup_rank.scalar_type() == torch::kInt);
         } else {
             psum_num_recv_tokens_per_scaleup_rank = torch::empty(
@@ -848,7 +1028,8 @@ public:
         int num_channels_per_sm = 1, num_channels = 1;
         const int num_smem_bytes = jit::device_runtime->get_num_smem_bytes();
         if (nccl_context->num_scaleout_ranks > 1) {
-            const auto dispatch_token_layout = get_dispatch_token_layout(hidden, x.element_size(), num_sf_packs, num_topk);
+            const auto dispatch_token_layout = get_dispatch_token_layout(hidden, x.element_size(), num_sf_packs, num_topk,
+                                                                          nccl_context->num_scaleout_ranks);
             const auto combine_token_layout = get_combine_token_layout(hidden, sizeof(nv_bfloat16), num_topk);
             EP_HOST_ASSERT(num_sms <= kNumMaxSMs);
             num_channels_per_sm = std::min<int>(
@@ -872,7 +1053,7 @@ public:
             if (cached_mode) {
                 const auto [num_tokens__, num_topk_] = get_shape<2>(dst_buffer_slot_idx);
                 EP_HOST_ASSERT(num_tokens == num_tokens__ and num_topk == num_topk_);
-                EP_HOST_ASSERT(dst_buffer_slot_idx.is_cuda() and dst_buffer_slot_idx.is_contiguous());
+                EP_HOST_ASSERT(dst_buffer_slot_idx.is_musa() and dst_buffer_slot_idx.is_contiguous());
                 EP_HOST_ASSERT(dst_buffer_slot_idx.scalar_type() == torch::kInt);
             } else {
                 // Allocate a new tensor
@@ -895,7 +1076,7 @@ public:
                     get_shape<4>(dst_buffer_slot_idx);
                 EP_HOST_ASSERT(num_channels == num_channels_ and nccl_context->num_scaleout_ranks == num_scaleout_ranks_ and
                                num_max_tokens_per_channel == num_max_tokens_per_channel_ and num_topk == num_topk_);
-                EP_HOST_ASSERT(dst_buffer_slot_idx.is_cuda() and dst_buffer_slot_idx.is_contiguous());
+                EP_HOST_ASSERT(dst_buffer_slot_idx.is_musa() and dst_buffer_slot_idx.is_contiguous());
                 EP_HOST_ASSERT(dst_buffer_slot_idx.scalar_type() == torch::kInt);
             } else {
                 dst_buffer_slot_idx = torch::empty(
@@ -918,7 +1099,7 @@ public:
                 const auto [num_channels_, num_max_forwarded_tokens_, num_forward_metadata_dims_] = get_shape<3>(token_metadata_at_forward.value());
                 EP_HOST_ASSERT(num_channels == num_channels_ and num_max_forwarded_tokens == num_max_forwarded_tokens_
                                and num_forward_metadata_dims == num_forward_metadata_dims_);
-                EP_HOST_ASSERT(token_metadata_at_forward->is_cuda() and token_metadata_at_forward->is_contiguous());
+                EP_HOST_ASSERT(token_metadata_at_forward->is_musa() and token_metadata_at_forward->is_contiguous());
                 EP_HOST_ASSERT(token_metadata_at_forward->scalar_type() == torch::kInt);
             } else {
                 token_metadata_at_forward = torch::empty(
@@ -937,7 +1118,7 @@ public:
                 EP_HOST_ASSERT(num_channels == num_channels__);
                 EP_HOST_ASSERT(d1_ == nccl_context->num_scaleout_ranks * num_max_tokens_per_channel + 1);
                 EP_HOST_ASSERT(d2_ == nccl_context->num_scaleup_ranks);
-                EP_HOST_ASSERT(channel_linked_list->is_cuda() and channel_linked_list->is_contiguous());
+                EP_HOST_ASSERT(channel_linked_list->is_musa() and channel_linked_list->is_contiguous());
                 EP_HOST_ASSERT(channel_linked_list->scalar_type() == torch::kInt);
             } else {
                 channel_linked_list = torch::empty(
@@ -991,7 +1172,7 @@ public:
                         num_sf_packs, sf_token_stride, sf_hidden_stride,
                         num_experts, num_topk, expert_alignment,
                         nccl_context->dev_comm, nccl_context->window,
-                        buffer,
+                        buffer, num_gpu_buffer_bytes,
                         workspace, mapped_host_workspace,
                         nccl_context->scaleout_rank_idx, nccl_context->scaleup_rank_idx,
                         nccl_context->num_scaleout_ranks, nccl_context->num_scaleup_ranks,
@@ -1016,14 +1197,20 @@ public:
             num_expanded_tokens = cached_num_expanded_tokens.value();
         } else if (do_cpu_sync) {
             // Non-cached mode with sync
+            const auto host_scaleup_rank_count = reinterpret_cast<volatile int64_t*>(
+                host_workspace_layout.get_scaleup_rank_count_ptr<false>());
+            const auto host_scaleup_expert_count = reinterpret_cast<volatile int64_t*>(
+                host_workspace_layout.get_scaleup_expert_count_ptr<false>());
+#ifdef ENABLE_CPU_TIMEOUT_CHECK
             const auto start_cpu_time = std::chrono::high_resolution_clock::now();
+#endif
             while (true) {
                 bool ready = true;
 
                 // Read number of received tokens from each scaleup rank
                 while (counter_scaleup_rank_idx < nccl_context->num_scaleup_ranks and ready) {
                     const auto count = math::encode_decode_positive(
-                        host_workspace_layout.get_scaleup_rank_count_ptr<false>()[counter_scaleup_rank_idx]);
+                        host_scaleup_rank_count[counter_scaleup_rank_idx]);
                     if ((ready = math::is_decoded_positive_ready(count))) {
                         num_recv_tokens += count;
                         ++ counter_scaleup_rank_idx;
@@ -1033,7 +1220,7 @@ public:
                 // Read expert counts
                 while (counter_local_expert_idx < num_local_experts and ready) {
                     const auto count = math::encode_decode_positive(
-                        host_workspace_layout.get_scaleup_expert_count_ptr<false>()[counter_local_expert_idx]);
+                        host_scaleup_expert_count[counter_local_expert_idx]);
                     if ((ready = math::is_decoded_positive_ready(count))) {
                         num_recv_tokens_per_expert_list.push_back(count);
                         num_expanded_tokens += count;
@@ -1058,9 +1245,11 @@ public:
                 }
 
                 // Timeout checks
+#ifdef ENABLE_CPU_TIMEOUT_CHECK
                 const auto now = std::chrono::high_resolution_clock::now();
                 if (std::chrono::duration_cast<std::chrono::seconds>(now - start_cpu_time).count() > num_cpu_timeout_secs)
                     throw EPExceptionWithLineInfo("Dispatch CPU wait", get_buffer_info());
+#endif
             }
         } else {
             // Non-cached mode without CPU sync, allocate with the worst case
@@ -1199,17 +1388,17 @@ public:
 
         // Check data
         const auto [num_tokens, hidden] = get_shape<2>(x);
-        EP_HOST_ASSERT(x.is_cuda() and x.is_contiguous());
+        EP_HOST_ASSERT(x.is_musa() and x.is_contiguous());
         EP_HOST_ASSERT(x.scalar_type() == torch::kBFloat16);
         EP_HOST_ASSERT((x.size(1) * x.element_size()) % sizeof(int4) == 0);
 
         // Check tensors at dispatch
         const auto [num_combined_tokens, num_topk] = get_shape<2>(combined_topk_idx);
         const auto [num_scaleup_ranks] = get_shape<1>(psum_num_recv_tokens_per_scaleup_rank);
-        EP_HOST_ASSERT(combined_topk_idx.is_cuda() and combined_topk_idx.is_contiguous());
+        EP_HOST_ASSERT(combined_topk_idx.is_musa() and combined_topk_idx.is_contiguous());
         EP_HOST_ASSERT(combined_topk_idx.scalar_type() == c10::CppTypeToScalarType<topk_idx_t>::value);
         EP_HOST_ASSERT(num_scaleup_ranks == nccl_context->num_scaleup_ranks);
-        EP_HOST_ASSERT(psum_num_recv_tokens_per_scaleup_rank.is_cuda() and psum_num_recv_tokens_per_scaleup_rank.is_contiguous());
+        EP_HOST_ASSERT(psum_num_recv_tokens_per_scaleup_rank.is_musa() and psum_num_recv_tokens_per_scaleup_rank.is_contiguous());
         EP_HOST_ASSERT(psum_num_recv_tokens_per_scaleup_rank.scalar_type() == torch::kInt);
         EP_HOST_ASSERT(num_combined_tokens <= num_max_tokens_per_rank);
 
@@ -1218,7 +1407,7 @@ public:
         const auto [num_reduced_tokens, num_topk_p2] = get_shape<2>(src_metadata);
         EP_HOST_ASSERT(num_reduced_tokens == (use_expanded_layout ? num_reduced_tokens : num_tokens));
         EP_HOST_ASSERT(num_topk_p2 == num_topk + 2);
-        EP_HOST_ASSERT(src_metadata.is_cuda() and src_metadata.is_contiguous());
+        EP_HOST_ASSERT(src_metadata.is_musa() and src_metadata.is_contiguous());
         EP_HOST_ASSERT(src_metadata.scalar_type() == torch::kInt);
 
         // Check optional tensors
@@ -1230,7 +1419,7 @@ public:
                 const auto [num_tokens__, num_topk__] = get_shape<2>(topk_weights.value());
                 EP_HOST_ASSERT(num_tokens == num_tokens__ and num_topk == num_topk__);
             }
-            EP_HOST_ASSERT(topk_weights->is_cuda() and topk_weights->is_contiguous());
+            EP_HOST_ASSERT(topk_weights->is_musa() and topk_weights->is_contiguous());
             EP_HOST_ASSERT(topk_weights->scalar_type() == torch::kFloat);
         }
 
@@ -1267,7 +1456,7 @@ public:
             token_metadata_at_forward_ptr = token_metadata_at_forward->data_ptr<int>();
             EP_HOST_ASSERT(d1 == nccl_context->num_scaleout_ranks * num_max_tokens_per_channel + 1);
             EP_HOST_ASSERT(d2 == 2 + num_topk * 2);
-            EP_HOST_ASSERT(token_metadata_at_forward->is_cuda() and token_metadata_at_forward->is_contiguous());
+            EP_HOST_ASSERT(token_metadata_at_forward->is_musa() and token_metadata_at_forward->is_contiguous());
             EP_HOST_ASSERT(token_metadata_at_forward->scalar_type() == torch::kInt);
 
             // Per-scaleup-peer-per-channel linked list
@@ -1276,7 +1465,7 @@ public:
             EP_HOST_ASSERT(num_channels == num_channels__);
             EP_HOST_ASSERT(d1_ == nccl_context->num_scaleout_ranks * num_max_tokens_per_channel + 1);
             EP_HOST_ASSERT(d2_ == nccl_context->num_scaleup_ranks);
-            EP_HOST_ASSERT(channel_linked_list->is_cuda() and channel_linked_list->is_contiguous());
+            EP_HOST_ASSERT(channel_linked_list->is_musa() and channel_linked_list->is_contiguous());
             EP_HOST_ASSERT(channel_linked_list->scalar_type() == torch::kInt);
         }
 

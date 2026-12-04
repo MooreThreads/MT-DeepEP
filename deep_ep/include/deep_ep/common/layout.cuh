@@ -22,6 +22,7 @@ struct WorkspaceLayout {
     static constexpr int kNumMaxInflightAGRS = 32;
 
     static constexpr int64_t kNumBarrierSignalBytes = 16;
+    static constexpr int64_t kNumGridBarrierSignalBytes = 8;
 
     __forceinline__ __device__ __host__
     WorkspaceLayout(void* workspace,
@@ -44,6 +45,9 @@ struct WorkspaceLayout {
         // Pure NVLink scaleup barrier signals
         int64_t num_bytes = 0;
         num_bytes += kNumBarrierSignalBytes;
+
+        // Local grid barrier signals
+        num_bytes += kNumGridBarrierSignalBytes;
 
         // Notify reduction workspace
         num_bytes += (kNumMaxRanks + kNumMaxExperts) * sizeof(int64_t);
@@ -87,8 +91,16 @@ struct WorkspaceLayout {
         return math::advance_ptr<int>(workspace, (2 + phase) * sizeof(int));
     }
 
+    __forceinline__ __device__ __host__ int* get_grid_barrier_counter_ptr() const {
+        return math::advance_ptr<int>(workspace, kNumBarrierSignalBytes);
+    }
+
+    __forceinline__ __device__ __host__ int* get_grid_barrier_phase_ptr() const {
+        return math::advance_ptr<int>(workspace, kNumBarrierSignalBytes + sizeof(int));
+    }
+
     __forceinline__ __device__ __host__ int64_t* get_notify_reduction_workspace_ptr() const {
-        return math::advance_ptr<int64_t>(workspace, kNumBarrierSignalBytes);
+        return math::advance_ptr<int64_t>(workspace, kNumBarrierSignalBytes + kNumGridBarrierSignalBytes);
     }
 
     template <bool kIsSendBuffer>
@@ -180,16 +192,19 @@ struct TokenLayout {
     int num_hidden_bytes, num_sf_bytes;
     // NOTES: the top-k index is always 32-bit
     bool with_metadata;
+    bool align_transport;
     int num_topk, num_metadata_bytes;
     void* base;
 
     __forceinline__ __device__ __host__
     TokenLayout(const int& num_hidden_bytes, const int& num_sf_bytes,
-                const int& num_topk, const bool& with_metadata, void* base = nullptr) :
+                const int& num_topk, const bool& with_metadata, void* base = nullptr,
+                const bool& align_transport = false) :
         num_hidden_bytes(num_hidden_bytes),
         num_sf_bytes(num_sf_bytes),
         // Metadata includes: top-k indices, weight and source rank/token index
         with_metadata(with_metadata),
+        align_transport(align_transport),
         num_topk(num_topk),
         num_metadata_bytes(num_topk * (sizeof(int) + sizeof(float)) +
                            (with_metadata ? (1 + num_topk) * sizeof(int) : 0)),
@@ -202,9 +217,14 @@ struct TokenLayout {
     __forceinline__ __device__ __host__ dtype_t get_num_bytes() const {
         const auto num_bytes = math::align(num_hidden_bytes, ptx::kNumTMAAlignBytes) +
                                math::align(num_sf_bytes, ptx::kNumTMAAlignBytes) +
-                               math::align(num_metadata_bytes, ptx::kNumTMAAlignBytes) +
-                               math::align<int>(kWithMBarrier ? sizeof(ptx::mbarrier) : 0, ptx::kNumTMAAlignBytes);
-        return static_cast<dtype_t>(num_bytes);
+                               math::align(num_metadata_bytes, ptx::kNumTMAAlignBytes);
+#if defined(MUSART_VERSION)
+        const auto payload_bytes = align_transport ? math::align(num_bytes, 64) : num_bytes;
+#else
+        const auto payload_bytes = num_bytes;
+#endif
+        return static_cast<dtype_t>(payload_bytes +
+            math::align<int>(kWithMBarrier ? sizeof(ptx::mbarrier) : 0, ptx::kNumTMAAlignBytes));
     }
 
     __forceinline__ __device__ __host__ void* get_base_ptr() const {
@@ -244,7 +264,7 @@ struct TokenLayout {
     }
 
     __forceinline__ __device__ ptx::mbarrier* get_mbarrier_ptr() const {
-        return math::advance_ptr<ptx::mbarrier>(get_metadata_ptr(), math::align(num_metadata_bytes, ptx::kNumTMAAlignBytes));
+        return math::advance_ptr<ptx::mbarrier>(base, get_num_bytes<false>());
     }
 };
 
@@ -306,7 +326,8 @@ struct BufferLayout {
     TokenLayout get_token_buffer(const int& token_idx, const bool& global = false) const {
         EP_UNIFIED_ASSERT(num_ranks == 1 or global);
         return TokenLayout(token_layout.num_hidden_bytes, token_layout.num_sf_bytes, token_layout.num_topk, token_layout.with_metadata,
-                           static_cast<int8_t*>(base) + token_layout.get_num_bytes<kWithMBarrier, int64_t>() * token_idx);
+                           static_cast<int8_t*>(base) + token_layout.get_num_bytes<kWithMBarrier, int64_t>() * token_idx,
+                           token_layout.align_transport);
     }
 };
 

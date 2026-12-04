@@ -49,6 +49,7 @@ private:
     // Can not use this unmapped pointer from outside
     void* raw_window_ptr;
     std::shared_ptr<symmetric::SymmetricMemory> symmetric_memory;
+    std::shared_ptr<symmetric::SymmetricMemory> workspace_symmetric_memory;
 
 public:
     // Global
@@ -67,9 +68,16 @@ public:
     // NCCL handles
     ncclComm_t comm;
     jit::NoRefPtr dev_comm;
+    // `window` always owns the workspace and therefore supports LSA barriers.
     ncclWindow_t window;
     void* mapped_window_ptr;
     std::vector<void*> nvl_window_ptrs;
+    // Engram-only mode keeps the mixed data allocation in a separate GIN-only window.
+    // In regular mode this aliases `window`.
+    ncclWindow_t data_window = nullptr;
+    void* data_window_ptr = nullptr;
+    void* host_storage_ptr = nullptr;
+    bool engram_only = false;
 
     // Configs
     int num_allocated_qps;
@@ -81,6 +89,7 @@ public:
     NCCLSymmetricMemoryContext(const int64_t& nccl_comm, const symmetric::cpu_comm_t& cpu_comm,
                                const int& num_ranks, const int& rank_idx,
                                const int64_t& num_bytes, const int64_t& num_cpu_bytes,
+                               const int64_t& num_workspace_bytes,
                                const bool& allow_hybrid_mode,
                                const int& sl_idx, const int& num_allocated_qps);
 

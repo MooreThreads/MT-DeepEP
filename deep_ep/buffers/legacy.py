@@ -1,5 +1,5 @@
 import os
-import torch
+import torch, torch_musa
 import torch.distributed as dist
 from typing import Callable, List, Tuple, Optional, Union
 
@@ -40,7 +40,12 @@ class Buffer:
                  allow_mnnvl: bool = False,
                  explicitly_destroy: bool = False,
                  enable_shrink: bool = False,
-                 comm: Optional["mpi4py.MPI.Comm"] = None) -> None:  # noqa: F821
+                 comm: Optional["mpi4py.MPI.Comm"] = None,
+                 use_ace: bool = False,
+                 num_ace_buffers: int = 1,
+                 token_num: int = 0,
+                 hidden_size: int = 0,
+                 num_topk: int = 0) -> None:  # noqa: F821
         """
         Initialize the communication buffer.
 
@@ -62,8 +67,9 @@ class Buffer:
                 otherwise, the resources will be released by the destructor.
                 Note: Releasing resources in the destructor may cause Python's exception handling process to hang.
             comm: the `mpi4py.MPI.Comm` communicator to use in case the group parameter is absent.
+            use_ace: whether to use ace for intranode, only support ep <= 8 in one node
         """
-        check_nvlink_connections(group)
+        # check_nvlink_connections(group)
 
         # Initialize the CPP runtime
         if group is not None:
@@ -89,8 +95,9 @@ class Buffer:
         self.low_latency_mode = low_latency_mode
         self.explicitly_destroy = explicitly_destroy
         self.enable_shrink = enable_shrink
+        self.use_ace = use_ace
         self.runtime = _C.Buffer(self.rank, self.group_size, num_nvl_bytes, num_rdma_bytes, low_latency_mode,
-                                 explicitly_destroy, enable_shrink, allow_mnnvl)
+                                 explicitly_destroy, enable_shrink, allow_mnnvl, use_ace, num_ace_buffers, token_num, hidden_size, num_topk)
 
         # Synchronize device IDs
         local_device_id = self.runtime.get_local_device_id()
@@ -107,6 +114,9 @@ class Buffer:
             assert num_qps_per_rank > 0
             os.environ['NVSHMEM_DISABLE_P2P'] = '0' if allow_nvlink_for_low_latency_mode else '1'
             os.environ['NVSHMEM_IB_ENABLE_IBGDA'] = '1'
+            os.environ['NVSHMEM_IBGDA_FORCE_NIC_BUF_MEMTYPE'] = os.environ.get('NVSHMEM_IBGDA_FORCE_NIC_BUF_MEMTYPE', 'hostmem')
+            os.environ['NVSHMEM_IBGDA_NIC_HANDLER'] = os.environ.get('NVSHMEM_IBGDA_NIC_HANDLER', 'gpu')
+            os.environ['NVSHMEM_IBGDA_NUM_REQUESTS_IN_BATCH'] = os.environ.get('NVSHMEM_IBGDA_NUM_REQUESTS_IN_BATCH', '4')
             os.environ['NVSHMEM_IBGDA_NUM_RC_PER_PE'] = f'{num_qps_per_rank}'
 
             # Make sure QP depth is always larger than the number of on-flight WRs, so that we can skip WQ slot check
@@ -119,7 +129,7 @@ class Buffer:
             # Disable NVLink SHARP
             os.environ['NVSHMEM_DISABLE_NVLS'] = '1'
             # NOTES: NVSHMEM initialization requires at least 256 MiB
-            os.environ['NVSHMEM_CUMEM_GRANULARITY'] = f'{2 ** 29}'
+            os.environ['NVSHMEM_MUMEM_GRANULARITY'] = f'{2 ** 29}'
 
             if not allow_mnnvl:
                 # Disable multi-node NVLink detection
@@ -131,8 +141,16 @@ class Buffer:
             nvshmem_unique_ids = all_gather_object(root_unique_id)
             root_unique_id = nvshmem_unique_ids[0 if low_latency_mode else self.runtime.get_root_rdma_rank(True)]
 
+        ace_unique_id = None
+        if self.use_ace == True:
+            # init ace comm
+            ace_unique_ids = [None, ] * self.group_size
+            if self.rank == 0:
+                ace_unique_id = self.runtime.get_ace_unique_id()
+            dist.all_gather_object(ace_unique_ids, ace_unique_id, group)
+            ace_unique_id = ace_unique_ids[0]
         # Make CPP runtime available
-        self.runtime.sync(device_ids, ipc_handles, root_unique_id)
+        self.runtime.sync(device_ids, ipc_handles, root_unique_id, ace_unique_id)
         assert self.runtime.is_available()
 
     def destroy(self):
@@ -165,7 +183,7 @@ class Buffer:
     @staticmethod
     def capture() -> EventOverlap:
         """
-        Capture a CUDA event on the current stream, i.e. `torch.cuda.current_stream()`.
+        Capture a CUDA event on the current stream, i.e. `torch.musa.current_stream()`.
 
         Returns:
             event: the captured event.
@@ -196,7 +214,7 @@ class Buffer:
             stream: the communication stream.
         """
         ts: torch.Stream = self.runtime.get_comm_stream()
-        return torch.cuda.Stream(stream_id=ts.stream_id, device_index=ts.device_index, device_type=ts.device_type)
+        return torch.musa.Stream(stream_id=ts.stream_id, device_index=ts.device_index, device_type=ts.device_type)
 
     def get_local_buffer_tensor(self,
                                 dtype: torch.dtype,
@@ -289,6 +307,9 @@ class Buffer:
         assert num_ranks in config_map, f'Unsupported number of EP ranks: {num_ranks}'
         return config_map[num_ranks]
 
+    def get_ace_combine_buffer(self, num_out_tokens: int, hidden: int, num_topk :int, with_topk: bool, buffer_index:int = 0):
+        return self.runtime.get_ace_combine_buffer(num_out_tokens, hidden, num_topk, with_topk, buffer_index)
+
     # noinspection PyTypeChecker
     def get_dispatch_layout(self, topk_idx: torch.Tensor, num_experts: int,
                             previous_event: Optional[EventOverlap] = None, async_finish: bool = False,
@@ -318,6 +339,51 @@ class Buffer:
                                              async_finish, allocate_on_comm_stream)
         return num_tokens_per_rank, num_tokens_per_rdma_rank, num_tokens_per_expert, is_token_in_rank, EventOverlap(event)
 
+    def dispatch_ace(self, x: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
+                     handle: Optional[Tuple] = None,
+                     topk_idx: Optional[torch.Tensor] = None, topk_weights: Optional[torch.Tensor] = None,
+                     num_tokens_per_rank: Optional[torch.Tensor] = None, num_tokens_per_expert: Optional[torch.Tensor] = None,
+                     expert_alignment: int = 1, previous_event: Optional[EventOverlap] = None, async_finish: bool = False, allocate_on_comm_stream: bool = False, buffer_idx: int = 0):
+        """
+        Dispatch tokens to different ranks using ACE.
+        All preprocessing (routing, permute) is done in C++ for better performance.
+        """
+        x, x_scales = x if isinstance(x, tuple) else (x, None)
+        if handle is not None:
+            assert topk_idx is None and topk_weights is None
+            global_stride_list, row_id_map_non_trans, num_recv_tokens, num_tokens, num_experts = handle
+            recv_x, recv_x_scales, _, _, _, _, _, _, event = \
+                self.runtime.intranode_ace_dispatch(
+                    x, x_scales, None, None,
+                    None, None,
+                    row_id_map_non_trans, global_stride_list, num_recv_tokens,
+                    num_experts,
+                    expert_alignment, buffer_idx,
+                    getattr(previous_event, 'event', None), async_finish, allocate_on_comm_stream)
+            return (recv_x, recv_x_scales) if x_scales is not None else recv_x, None, None, None, None, EventOverlap(event)
+            
+        recv_x, recv_x_scales, recv_topk_idx, recv_topk_weights, num_recv_tokens_per_expert_list, row_id_map_non_trans, global_stride_list, num_recv_tokens, event = \
+            self.runtime.intranode_ace_dispatch(
+                x, x_scales, topk_idx, topk_weights,
+                num_tokens_per_rank, num_tokens_per_expert,
+                None, None, 0, 0,
+                expert_alignment, buffer_idx,
+                getattr(previous_event, 'event', None), async_finish, allocate_on_comm_stream)
+
+        handle = (global_stride_list, row_id_map_non_trans, num_recv_tokens, x.size(0), num_tokens_per_expert.size(0))
+        return (recv_x, recv_x_scales) if x_scales is not None else recv_x, recv_topk_idx, recv_topk_weights, num_recv_tokens_per_expert_list, handle, EventOverlap(event)
+
+
+    def combine_ace(self, x: torch.Tensor, handle: Tuple, topk_weights: Optional[torch.Tensor] = None, previous_event: Optional[EventOverlap] = None, async_finish: bool = False, allocate_on_comm_stream: bool = False):
+        """
+        Combine tokens using ACE.
+        unpermute is now done in C++ for better performance.
+        """
+        global_stride_list, row_id_map_non_trans, num_recv_tokens, num_tokens, num_experts = handle
+        
+        recv_x, output, combined_topk_weights, event = self.runtime.intranode_ace_combine(x, topk_weights, global_stride_list, row_id_map_non_trans, num_tokens, num_experts, getattr(previous_event, 'event', None), async_finish, allocate_on_comm_stream)
+        return output, combined_topk_weights, EventOverlap(event)
+
     # noinspection PyTypeChecker
     def dispatch(self, x: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
                  handle: Optional[Tuple] = None,
@@ -327,7 +393,7 @@ class Buffer:
                  expert_alignment: int = 1, num_worst_tokens: int = 0,
                  config: Optional[Config] = None,
                  previous_event: Optional[EventOverlap] = None, async_finish: bool = False,
-                 allocate_on_comm_stream: bool = False) -> \
+                 allocate_on_comm_stream: bool = False, ace_buffer_idx: int = 0) -> \
             Tuple[Union[Tuple[torch.Tensor, torch.Tensor], torch.Tensor], Optional[torch.Tensor],
             Optional[torch.Tensor], List[int], Tuple, EventOverlap]:
         """
@@ -370,7 +436,6 @@ class Buffer:
             event: the event after executing the kernel (valid only if `async_finish` is set).
         """
         check_torch_deterministic()
-
         # Default config
         config = self.get_dispatch_config(self.group_size) if config is None else config
 
@@ -380,6 +445,10 @@ class Buffer:
             return self.internode_dispatch(x, handle, num_tokens_per_rank, num_tokens_per_rdma_rank, is_token_in_rank,
                                            num_tokens_per_expert, topk_idx, topk_weights, expert_alignment, config, previous_event,
                                            async_finish, allocate_on_comm_stream)
+
+        if self.use_ace:
+            # assert topk_idx is not None and topk_weights is not None, 'ACE dispatch requires topk_idx and topk_weights'
+            return self.dispatch_ace(x, handle, topk_idx, topk_weights, num_tokens_per_rank, num_tokens_per_expert,  expert_alignment, previous_event, async_finish, allocate_on_comm_stream, ace_buffer_idx)
 
         # Launch the kernel with cached or non-cached mode
         x, x_scales = x if isinstance(x, tuple) else (x, None)
@@ -435,13 +504,16 @@ class Buffer:
             event: the event after executing the kernel (valid only if `async_finish` is set).
         """
         check_torch_deterministic()
-
         # Default config
         config = self.get_combine_config(self.group_size) if config is None else config
 
         # Internode
         if self.runtime.get_num_rdma_ranks() > 1:
             return self.internode_combine(x, handle, topk_weights, bias, config, previous_event, async_finish, allocate_on_comm_stream)
+
+        if self.use_ace:
+            combined_x, combined_topk_weights, event = self.combine_ace(x, handle, topk_weights, previous_event, async_finish, allocate_on_comm_stream)
+            return combined_x, combined_topk_weights, event
 
         # NOTES: the second `_` is for the sending side, so we should use the third one
         rank_prefix_matrix, _, channel_prefix_matrix, src_idx, is_recv_token_in_rank, send_head = handle

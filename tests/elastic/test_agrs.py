@@ -1,7 +1,7 @@
 import argparse
 import math
 import random
-import torch
+import torch, torch_musa
 import torch.distributed as dist
 import numpy as np
 
@@ -13,7 +13,7 @@ def all_gather_ref(shape: tuple, rank_idx: int, num_ranks: int, round_idx: int =
     ref_list = []
     for i in range(num_ranks):
         torch.manual_seed(42 + round_idx * 43 + i)
-        ref_list.append(torch.randn(shape, dtype=torch.bfloat16, device='cuda'))
+        ref_list.append(torch.randn(shape, dtype=torch.bfloat16, device='musa'))
     return ref_list[rank_idx], torch.stack(ref_list, dim=0)
 
 
@@ -57,7 +57,7 @@ def generate_stress_ops(
 def do_all_gather(buffer: deep_ep.ElasticBuffer,
                   is_inplace: bool, is_batched: bool,
                   tensors: tuple[torch.Tensor, ...],
-                  start_event: torch.cuda.Event | None = None):
+                  start_event: torch.musa.Event | None = None):
     # Copy into buffer if inplace
     if is_inplace:
         ag_tensors = buffer.agrs_get_inplace_tensor(tuple(t.shape for t in tensors), torch.bfloat16)
@@ -68,7 +68,7 @@ def do_all_gather(buffer: deep_ep.ElasticBuffer,
 
     # Record event
     if start_event is not None:
-        torch.zeros(int(256e6 // 4), dtype=torch.int, device='cuda')  # flush L2 cache
+        torch.zeros(int(256e6 // 4), dtype=torch.int, device='musa')  # flush L2 cache
         start_event.record()
 
     # Do all-gather
@@ -117,7 +117,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         ops, tensors, refs = generate_stress_ops(num_ops, num_max_inflight_agrs, shape, rank_idx, num_ranks)
         results = [None] * num_ops
         handles = dict()
-        torch.cuda.synchronize()
+        torch.musa.synchronize()
         for op, indices in ops:
             if op == 'create_session':
                 buffer.create_agrs_session()
@@ -156,15 +156,15 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     for num_bytes in (2 ** p for p in range(20, 27)):
         # Create tensors
         shape = (num_bytes // 2, )
-        tensors = tuple(torch.randn(shape, dtype=torch.bfloat16, device='cuda') for _ in range(num_max_inflight_agrs))
+        tensors = tuple(torch.randn(shape, dtype=torch.bfloat16, device='musa') for _ in range(num_max_inflight_agrs))
 
         # Tests
         for is_inplace in (False, True):
             for is_batched in (False, True):
                 num_tests = 50
-                start_events = [torch.cuda.Event(enable_timing=True) for _ in range(num_tests)]
-                end_events = [torch.cuda.Event(enable_timing=True) for _ in range(num_tests)]
-                torch.cuda.synchronize()
+                start_events = [torch.musa.Event(enable_timing=True) for _ in range(num_tests)]
+                end_events = [torch.musa.Event(enable_timing=True) for _ in range(num_tests)]
+                torch.musa.synchronize()
 
                 for i in range(num_tests):
                     with buffer.agrs_new_session():
@@ -172,7 +172,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                         for h in wait_handles:
                             h()
                     end_events[i].record()
-                torch.cuda.synchronize()
+                torch.musa.synchronize()
 
                 times = np.array([s.elapsed_time(e) / 1e3 for s, e in zip(start_events, end_events, strict=True)])[1:]
                 avg_t = np.average(times)

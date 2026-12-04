@@ -1,6 +1,6 @@
 #pragma once
 
-#include <stdexcept>
+
 
 
 namespace deep_ep::elastic {
@@ -22,7 +22,7 @@ constexpr int get_max_unroll_factor() {
     for (int i = kMaxUnrollFactor; i >= 1; -- i)
         if (kLength % (kWarpSize * i) == 0)
             return i;
-    throw std::logic_error("Invalid length, cannot find unrolling factor");
+    return 1;
 }
 
 // Determine the vector type for combine loads/stores based on arch and hidden size alignment
@@ -60,6 +60,7 @@ void combine_reduce(const int& lane_idx, int (&topk_slot_idx)[kNumValidTopk],
                     const get_src_buffer_ptr_func_t& get_src_buffer_ptr_func,
                     const wait_buffer_func_t& wait_buffer_func,
                     vec_t* bias_0 = nullptr, vec_t* bias_1 = nullptr) {
+#if !USE_MUSA
     constexpr int kNumElemsPerVec = sizeof(vec_t) / sizeof(nv_bfloat16);
     EP_STATIC_ASSERT(kNumElemsPerVec % 2 == 0, "Invalid number of elements");
     EP_STATIC_ASSERT(kHiddenVec % (kUnrollFactor * 32) == 0, "Invalid unrolling");
@@ -167,6 +168,73 @@ void combine_reduce(const int& lane_idx, int (&topk_slot_idx)[kNumValidTopk],
             }
         }
     }
+#else
+    constexpr int kNumElemsPerVec = sizeof(vec_t) / sizeof(nv_bfloat16);
+    EP_STATIC_ASSERT(kNumElemsPerVec % 2 == 0, "Invalid number of elements");
+    EP_STATIC_ASSERT(kHiddenVec % (kUnrollFactor * 32) == 0, "Invalid unrolling");
+    EP_STATIC_ASSERT(kNumValidTopk > 0, "Invalid top-k");
+
+    #pragma unroll 1
+    for (int i = 0; i < kHiddenVec / (kUnrollFactor * 32); ++ i) {
+        // Add bias
+        float2 reduced[kUnrollFactor * kNumElemsPerVec / 2] = {};
+        const auto add_bias = [&](const vec_t* base_ptr) {
+            // Read
+            vec_t values[kUnrollFactor];
+            #pragma unroll
+            for (int j = 0; j < kUnrollFactor; ++ j)
+                values[j] = ptx::ldg(base_ptr + i * (kUnrollFactor * 32) + j * 32 + lane_idx);
+
+            // Reduce
+            const auto bf162_view = reinterpret_cast<nv_bfloat162*>(values);
+
+            for (int j = 0; j < kUnrollFactor * kNumElemsPerVec / 2; ++ j)
+                ptx::accumulate(reduced[j], bf162_view[j]);
+        };
+        bias_0 != nullptr ? add_bias(bias_0) : void();
+        bias_1 != nullptr ? add_bias(bias_1) : void();
+
+        #pragma unroll
+        for (int k = 0; k < kNumValidTopk; ++ k) {
+            if (topk_slot_idx[k] < 0) {
+                if (k >= kNumExpectedTopk)
+                    break;
+                else
+                    continue;
+            }
+
+            // Read values
+            const auto src_base_ptr = get_src_buffer_ptr_func(topk_slot_idx[k]);
+            vec_t values[kUnrollFactor] = {};
+            #pragma unroll
+            for (int j = 0; j < kUnrollFactor; ++ j) {
+                values[j] = ptx::ldg_with_gez_pred(
+                    src_base_ptr + (i * (kUnrollFactor * 32) + j * 32 + lane_idx), topk_slot_idx[k]);
+            }
+
+            // Reduce
+            const auto bf162_view = reinterpret_cast<nv_bfloat162*>(values);
+
+            for (int j = 0; j < kUnrollFactor * kNumElemsPerVec / 2; ++ j)
+                ptx::accumulate(reduced[j], bf162_view[j]);
+        }
+
+        // Wait buffer releases for the first write
+        if (i == 0)
+            wait_buffer_func();
+
+        // Cast into shared memory
+        #pragma unroll
+        for (int j = 0; j < kUnrollFactor; ++ j) {
+            vec_t casted_value;
+            auto bf162_view = reinterpret_cast<nv_bfloat162*>(&casted_value);
+            #pragma unroll
+            for (int l = 0; l < kNumElemsPerVec / 2; ++ l)
+                bf162_view[l] = __float22bfloat162_rn(reduced[j * (kNumElemsPerVec / 2) + l]);
+            dst_buffer_ptr[i * (kUnrollFactor * 32) + j * 32 + lane_idx] = casted_value;
+        }
+    }
+#endif
 }
 
 }  // namespace deep_ep::elastic

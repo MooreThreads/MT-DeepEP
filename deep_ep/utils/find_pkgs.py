@@ -65,7 +65,8 @@ def find_nccl_root(optional: bool = False):
     Returns:
         root: the NCCL root directory.
     """
-    return find_pkg_root('nccl', lib_name='libnccl.so', optional=optional)
+    # return find_pkg_root('nccl', lib_name='libnccl.so', optional=optional)
+    return '/usr/local/musa/'
 
 
 @functools.lru_cache()
@@ -79,4 +80,6 @@ def find_nvshmem_root(optional: bool = False):
     Returns:
         root: the NVSHMEM root directory.
     """
-    return find_pkg_root('nvshmem', optional=optional)
+    # return find_pkg_root('nvshmem', optional=optional)
+    return '/usr/local/mtshmem'
+

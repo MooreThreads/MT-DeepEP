@@ -115,6 +115,112 @@ void combine(cudaDataType_t type,
 
 }  // namespace intranode
 
+// Intranode_ace kernels
+namespace intranode_ace {
+
+void ace_notify_dispatch(int *moe_recv_counter_mapped,
+                         int *global_stride_mapped,
+                         int *moe_recv_expert_counter_mapped,
+                         const int* num_tokens_per_rank,
+                         const int* num_tokens_per_expert,
+                         void** buffer_ptrs,
+                         int** barrier_signal_ptrs,
+                         int rank,
+                         int num_ranks,
+                         int num_experts,
+                         int expert_alignment,
+                         musaStream_t stream);
+
+void fused_unique_routing_kernel_launch(
+    const void* topk_idx_ptr,
+    void* routing_map_ptr,
+    int num_tokens,
+    int num_topk,
+    int num_experts,
+    int num_ranks,
+    musaStream_t stream);
+
+void make_row_id_map_kernel_launch(
+    const void* routing_map_ptr,
+    void* row_id_map_non_trans_ptr,
+    int num_tokens,
+    int num_experts,
+    int* workspace_buffer,
+    int* workspace_prefix_buffer,
+    size_t workspace_capacity,
+    int* block_sums_buffer,
+    int* block_prefix_buffer,
+    size_t scan_buffer_capacity,
+    musaStream_t stream);
+
+void make_row_id_map_sparse_kernel_launch(
+    const void* topk_idx_ptr,
+    void* row_id_map_non_trans_ptr,
+    int num_tokens,
+    int num_topk,
+    int num_experts,
+    int num_ranks,
+    int* workspace_buffer,
+    int* workspace_prefix_buffer,
+    size_t workspace_capacity,
+    musaStream_t stream);
+
+
+void moe_permute_mask_kernel_launch(
+    void* output,
+    const void* input,
+    const void* row_id_map,
+    void* out_topk_idx,
+    void* out_topk_weights,
+    const void* topk_idx,
+    const void* topk_weights,
+    int num_tokens,
+    int num_experts,
+    int hidden_size,
+    int num_experts_per_rank,
+    int num_topk,
+    int num_out_tokens,
+    musaStream_t stream,
+    int dtype);
+
+void moe_permute_fp8_unified_kernel_launch(
+    void* output_tokens,
+    const void* input_tokens,
+    void* output_scales,
+    const void* input_scales,
+    const void* row_id_map,
+    void* out_topk_idx,
+    void* out_topk_weights,
+    const void* topk_idx,
+    const void* topk_weights,
+    int num_tokens,
+    int num_experts,
+    int hidden_size,
+    int num_scales,
+    int num_experts_per_rank,
+    int num_topk,
+    int num_out_tokens,
+    musaStream_t stream,
+    int token_dtype,
+    int scale_dtype);
+
+void moe_unpermute_mask_kernel_launch(
+    void* output,
+    const void* input,
+    const void* row_id_map,
+    void* ordered_row_ids,
+    const void* topk_weights,
+    void* out_topk_weights,
+    int num_tokens,
+    int num_experts,
+    int hidden_size,
+    int num_topk,
+    musaStream_t stream,
+    int dtype);
+
+
+}  // namespace intranode_ace
+
 // Internode kernels
 namespace internode {
 

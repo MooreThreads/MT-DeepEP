@@ -58,9 +58,11 @@ __forceinline__ __device__ void barrier(int thread_id, int rank, int num_ranks, 
                 ;
             // Mask rank if timeout
             if (wait_recv_cost > LEGACY_NUM_TIMEOUT_CYCLES) {
+#ifdef ENABLE_TIMEOUT_CHECK
                 printf("Warning: DeepEP timeout for barrier, rank %d, dst_rank %d\n", rank, dst_rank);
                 if (mask_buffer_ptr == nullptr)
                     trap();
+#endif
                 atomicExch(mask_buffer_ptr + dst_rank, 1);
             }
         }
@@ -86,10 +88,10 @@ __launch_bounds__(kNumThreads, 1) __global__ void clean_low_latency_buffer(int* 
         barrier<kNumThreads>(thread_id, rank, num_ranks, mask_buffer_ptr, sync_buffer_ptr);
 
     // Clean
-    #pragma unroll
+    // #pragma unroll
     for (int i = thread_id; i < num_clean_int_0; i += kNumThreads)
         clean_0[i] = 0;
-    #pragma unroll
+    // #pragma unroll
     for (int i = thread_id; i < num_clean_int_1; i += kNumThreads)
         clean_1[i] = 0;
 
@@ -125,7 +127,9 @@ void clean_low_latency_buffer(int* clean_0,
                   sync_buffer_ptr);
 }
 
-template <bool kUseFP8, bool kUseUE8M0, int kHidden>
+#define NUM_MAX_WARP_GROUPS 32
+#define NUM_MAX_EXPERTS_SHARED 720
+template <bool kUseFP8, bool kUseUE8M0, int kHidden, int kNumWarpGroups=NUM_MAX_WARP_GROUPS, bool smallNumExperts = false>
 __global__ __launch_bounds__(1024, 1) void dispatch(void* packed_recv_x,
                                                     void* packed_recv_x_scales,
                                                     int* packed_recv_src_info,
@@ -157,7 +161,9 @@ __global__ __launch_bounds__(1024, 1) void dispatch(void* packed_recv_x,
     const auto thread_id = static_cast<int>(threadIdx.x);
     const auto warp_id = thread_id / 32, lane_id = get_lane_id();
     const auto num_sms = static_cast<int>(gridDim.x);
-    const auto num_warps = num_warp_groups * num_warps_per_group;
+    const auto num_warps = blockDim.x / 32;
+    const auto num_expert_warps = num_warp_groups * num_warps_per_group;
+    const bool is_expert_warp = warp_id < num_expert_warps;
     const auto num_local_experts = num_experts / num_ranks;
     const auto warp_group_id = warp_id / num_warps_per_group;
     const auto sub_warp_id = warp_id % num_warps_per_group;
@@ -171,19 +177,49 @@ __global__ __launch_bounds__(1024, 1) void dispatch(void* packed_recv_x,
     // FP8 staffs
     constexpr int kNumPerChannels = 128;
     const int num_scales = kHidden / kNumPerChannels;
+    const int fixed_num_reduced_warps = 4;
     const size_t hidden_bytes = kHidden * (kUseFP8 ? sizeof(__nv_fp8_storage_t) : sizeof(nv_bfloat16));
     const size_t hidden_int4 = hidden_bytes / sizeof(int4);
 
     // Message package: index at source (int), 3 reserved int fields, hidden data, FP8 scales
     // NOTES: currently we have 3 reserved int fields for future use
     using vec_t = std::conditional_t<kUseFP8, int2, int4>;
-    const size_t num_bytes_per_msg = sizeof(int4) + (kUseFP8 ? (kHidden + num_scales * sizeof(float)) : (kHidden * sizeof(nv_bfloat16)));
+    const size_t num_bytes_per_msg = align_up<size_t>(sizeof(int4) + (kUseFP8 ? (kHidden + num_scales * sizeof(float)) : (kHidden * sizeof(nv_bfloat16))), LEGACY_NUM_BUFFER_ALIGNMENT_BYTES);
     const size_t num_int4_per_msg = num_bytes_per_msg / sizeof(int4);
     EP_DEVICE_ASSERT(num_bytes_per_msg % sizeof(int4) == 0);
 
     // Expert counts
-    constexpr int kNumMaxWarpGroups = 32;
+    constexpr int kNumMaxWarpGroups = kNumWarpGroups;
     __shared__ int shared_num_tokens_sent_per_expert[kNumMaxWarpGroups];
+
+    __shared__ nvshmemi_ibgda_device_qp_t shared_qp_arr[NUM_MAX_EXPERTS_SHARED];
+    if constexpr (smallNumExperts) {
+        for (int expert_id = thread_id; expert_id < num_experts; expert_id += blockDim.x) {
+            memcpy_global2shared(shared_qp_arr + expert_id,
+                                 ibgda_get_rc(expert_id / num_local_experts, expert_id % num_local_experts),
+                                 1);
+        }
+        __syncthreads_lm();
+    }
+
+    __musa::async_barrier bar(1);
+    bar.init_arrival(num_warps - fixed_num_reduced_warps);
+
+    __musa::async_barrier reduce_bar(2);
+    reduce_bar.init_arrival(fixed_num_reduced_warps);
+
+    __musa::async_barrier bars[kNumMaxWarpGroups];
+
+    #pragma unroll
+    for (int i = 0; i < kNumMaxWarpGroups; ++i) {
+          bars[i] = __musa::async_barrier(i + 3);
+          bars[i].init_arrival(num_warps_per_group);
+    }
+    
+    for (int i = thread_id; i < kNumMaxWarpGroups; i += blockDim.x) {
+        shared_num_tokens_sent_per_expert[i] = 0;
+    }
+    __syncthreads_lm();
 
     // Sending phase
     if ((phases & LEGACY_LOW_LATENCY_SEND_PHASE) == 0)
@@ -192,11 +228,11 @@ __global__ __launch_bounds__(1024, 1) void dispatch(void* packed_recv_x,
     // There are 2 kinds of warps in this part:
     // 1. The first-kind warps for FP8 cast and sending top-k tokens
     // 2. The last warp for reading `topk_idx` and count for per-expert information
-    if (warp_id < num_warps - 1) {
+    if (warp_id < num_warps - fixed_num_reduced_warps) {
         constexpr int kNumElemsPerRead = sizeof(int4) / sizeof(nv_bfloat16);
         EP_STATIC_ASSERT(kHidden % (32 * kNumElemsPerRead) == 0, "Invalid hidden");
         EP_STATIC_ASSERT(kNumElemsPerRead * 32 % kNumPerChannels == 0, "Invalid vectorization");
-        const auto num_threads = (num_warps - 1) * 32;
+        const auto num_threads = (num_warps - fixed_num_reduced_warps) * 32;
         const size_t hidden_bf16_int4 = kHidden / kNumElemsPerRead;
 
         for (int token_idx = sm_id; token_idx < num_tokens; token_idx += num_sms) {
@@ -206,15 +242,15 @@ __global__ __launch_bounds__(1024, 1) void dispatch(void* packed_recv_x,
             const auto rdma_x_scales = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(rdma_x_vec) + hidden_bytes);
 
             // Overlap top-k index read and source token index writes
-            auto dst_expert_idx = warp_id < num_topk ? static_cast<int>(__ldg(topk_idx + token_idx * num_topk + warp_id)) : -1;
+            auto dst_expert_idx = warp_id < num_topk ? static_cast<int>(ldg(topk_idx + token_idx * num_topk + warp_id)) : -1;
             thread_id == 0 ? (*rdma_x_src_idx = token_idx) : 0;
 
             // FP8 cast
             EP_STATIC_ASSERT(hidden_bf16_int4 % 32 == 0, "Must use the full warp to reduce");
-            #pragma unroll
+            // #pragma unroll
             for (int i = thread_id; i < hidden_bf16_int4; i += num_threads) {
                 // Read
-                auto int4_value = __ldg(x_int4 + i);
+                auto int4_value = ldg(x_int4 + i);
 
                 if constexpr (kUseFP8) {
                     // Calculate local amax
@@ -248,7 +284,12 @@ __global__ __launch_bounds__(1024, 1) void dispatch(void* packed_recv_x,
                     rdma_x_vec[i] = *reinterpret_cast<vec_t*>(&int4_value);
                 }
             }
+#if USE_MUSA
+            unsigned phase_id = bar.arrive();
+            bar.wait(phase_id);
+#else
             asm volatile("bar.sync 1, %0;" ::"r"(num_threads));
+#endif
 
             // Issue IBGDA sends
             if (dst_expert_idx >= 0) {
@@ -263,57 +304,63 @@ __global__ __launch_bounds__(1024, 1) void dispatch(void* packed_recv_x,
                 const auto dst_p2p_ptr = nvshmemi_get_p2p_ptr(dst_ptr, rank, dst_rank);
                 if (not is_rank_masked<true>(mask_buffer_ptr, dst_rank)) {
                     if (dst_p2p_ptr == 0) {
-                        nvshmemi_ibgda_put_nbi_warp(dst_ptr, src_ptr, num_bytes_per_msg, dst_rank, dst_expert_local_idx, lane_id, slot_idx);
+                        if constexpr (smallNumExperts)
+                            nvshmemi_ibgda_put_nbi_warp(
+                                dst_ptr, src_ptr, num_bytes_per_msg, dst_rank, dst_expert_local_idx, lane_id, slot_idx, &shared_qp_arr[dst_expert_idx]);
+                        else
+                            nvshmemi_ibgda_put_nbi_warp(
+                                dst_ptr, src_ptr, num_bytes_per_msg, dst_rank, dst_expert_local_idx, lane_id, slot_idx);
                     } else {
                         // NOTES: only 2 load iterations for 7K hidden with 8 unrolls
                         const auto* src_int4_ptr = reinterpret_cast<const int4*>(src_ptr);
                         const auto* dst_int4_ptr = reinterpret_cast<int4*>(dst_p2p_ptr);
-                        UNROLLED_WARP_COPY(8, lane_id, num_int4_per_msg, dst_int4_ptr, src_int4_ptr, ld_nc_global, st_na_global);
+                        UNROLLED_WARP_COPY(8, lane_id, num_int4_per_msg, dst_int4_ptr, src_int4_ptr, ld_normal, st_na_global);
                     }
                 }
 
                 // Increase counter after finishing
                 __syncwarp();
+                lane_id == 0 && dst_p2p_ptr != 0 ? __threadfence_system_noflush() : (void)0; // data and flag counter are separate
                 lane_id == 0 ? atomic_add_release_global(atomic_finish_counter_per_expert + dst_expert_idx, 1) : 0;
             }
         }
-    } else if (warp_id == num_warps - 1) {
+    } else if (warp_id >= num_warps - fixed_num_reduced_warps) {
         EP_DEVICE_ASSERT(num_sms > 1);
+        int reduce_warp_id = (warp_id - (num_warps - fixed_num_reduced_warps));
         if (sm_id == 0) {
             // The first SM is also responsible for checking QPs
             EP_DEVICE_ASSERT(ibgda_get_state()->num_rc_per_pe >= num_local_experts);
 
             // The first SM is also responsible for cleaning the next buffer
-            #pragma unroll
-            for (int i = lane_id; i < num_next_clean_int; i += 32)
+            // #pragma unroll
+            for (int i = lane_id + reduce_warp_id * 32; i < num_next_clean_int; i += fixed_num_reduced_warps * 32)
                 next_clean[i] = 0;
 
             // Notify before executing `int_p`
             __syncwarp();
-            #pragma unroll
-            for (int i = lane_id; i < num_experts; i += 32)
+            // #pragma unroll
+            for (int i = lane_id + reduce_warp_id * 32; i < num_experts; i += fixed_num_reduced_warps * 32)
                 atomic_add_release_global(atomic_finish_counter_per_expert + i, LEGACY_FINISHED_SUM_TAG);
         }
 
         // This SM should be responsible for some destination experts, read `topk_idx` for them
-        int expert_count[kNumMaxWarpGroups] = {0};
         const auto expert_begin_idx = sm_id * num_warp_groups;
         const auto expert_end_idx = min(expert_begin_idx + num_warp_groups, num_experts);
 
         // Per lane count
-        #pragma unroll 8
-        for (int i = lane_id; i < num_tokens * num_topk; i += 32) {
-            auto idx = static_cast<int>(__ldg(topk_idx + i));
+        // #pragma unroll 8
+        for (int i = lane_id + reduce_warp_id * 32; i < num_tokens * num_topk; i += fixed_num_reduced_warps * 32) {
+            auto idx = static_cast<int>(ldg(topk_idx + i));
             if (idx >= expert_begin_idx and idx < expert_end_idx)
-                expert_count[idx - expert_begin_idx]++;
+                atomicAdd(&shared_num_tokens_sent_per_expert[(idx - expert_begin_idx)], 1);
         }
+        unsigned phase_id = reduce_bar.arrive();
+        reduce_bar.wait(phase_id);
 
         // Warp reduce
-        #pragma unroll
-        for (int i = expert_begin_idx; i < expert_end_idx; ++i) {
-            auto sum = warp_reduce_sum(expert_count[i - expert_begin_idx]);
-            if (lane_id == 0) {
-                shared_num_tokens_sent_per_expert[i - expert_begin_idx] = sum;
+        if (reduce_warp_id == 0 and lane_id == 0) {
+            for (int i = expert_begin_idx; i < expert_end_idx; ++i) {
+                auto sum = shared_num_tokens_sent_per_expert[i - expert_begin_idx];
                 atomic_add_release_global(atomic_finish_counter_per_expert + i, LEGACY_FINISHED_SUM_TAG - sum);
             }
         }
@@ -321,7 +368,7 @@ __global__ __launch_bounds__(1024, 1) void dispatch(void* packed_recv_x,
     __syncthreads();
 
     // Issue count sends
-    if (responsible_expert_idx < num_experts and sub_warp_id == 0 and lane_id == 0) {
+    if (is_expert_warp and responsible_expert_idx < num_experts and sub_warp_id == 0 and lane_id == 0) {
         const auto dst_rank = responsible_expert_idx / num_local_experts;
         const auto dst_expert_local_idx = responsible_expert_idx % num_local_experts;
         const auto num_tokens_sent = shared_num_tokens_sent_per_expert[responsible_expert_idx - sm_id * num_warp_groups];
@@ -333,9 +380,13 @@ __global__ __launch_bounds__(1024, 1) void dispatch(void* packed_recv_x,
         auto dst_p2p_ptr = nvshmemi_get_p2p_ptr(dst_ptr, rank, dst_rank);
         if (not is_rank_masked(mask_buffer_ptr, dst_rank)) {
             if (dst_p2p_ptr == 0) {
-                nvshmemi_ibgda_amo_nonfetch_add(reinterpret_cast<int*>(dst_ptr), -num_tokens_sent - 1, dst_rank, dst_expert_local_idx);
+                if constexpr (smallNumExperts)
+                    nvshmemi_ibgda_amo_nonfetch_add_one_shot(reinterpret_cast<int*>(dst_ptr), -num_tokens_sent - 1, dst_rank, dst_expert_local_idx, &shared_qp_arr[responsible_expert_idx]);
+                else
+                    nvshmemi_ibgda_amo_nonfetch_add(reinterpret_cast<int*>(dst_ptr), -num_tokens_sent - 1, dst_rank, dst_expert_local_idx);
             } else {
-                st_release_sys_global(reinterpret_cast<int*>(dst_p2p_ptr), -num_tokens_sent - 1);
+                // all the stores done by memory_fence() in barrier_block()
+                *reinterpret_cast<int*>(dst_p2p_ptr) = -num_tokens_sent - 1;
             }
         }
 
@@ -346,6 +397,10 @@ __global__ __launch_bounds__(1024, 1) void dispatch(void* packed_recv_x,
         // Clean `packed_recv_count`
         if (dst_rank == 0)
             packed_recv_count[dst_expert_local_idx] = 0;
+
+#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ == 320)
+        __threadfence_system();
+#endif
     }
     __syncwarp();
 
@@ -356,10 +411,14 @@ LOW_LATENCY_DISPATCH_RECV:
 
     // For send-and-recv kernels, we need a grid sync for making `packed_recv_count` visible
     if (phases & LEGACY_LOW_LATENCY_SEND_PHASE)
-        cg::this_grid().sync();
+    {
+        int *sync_buffer = rdma_recv_count + num_experts;
+        grid_barrier(num_sms, sync_buffer);
+    }
+    // cg::this_grid().sync();
 
     // Receiving and packing
-    if (responsible_expert_idx < num_experts) {
+    if (is_expert_warp and responsible_expert_idx < num_experts) {
         const auto src_rank = responsible_expert_idx / num_local_experts;
         const auto local_expert_idx = responsible_expert_idx % num_local_experts;
         const auto rdma_recv_x_uint8 = static_cast<uint8_t*>(rdma_recv_x) +
@@ -379,8 +438,8 @@ LOW_LATENCY_DISPATCH_RECV:
         // Wait tokens to arrive
         // NOTES: using sub-warp 1 to overlap with sub-warp 0
         int num_recv_tokens = 0, recv_token_begin_idx;
-        EP_DEVICE_ASSERT(num_warps_per_group > 1 and num_warp_groups < 15);
-        if (sub_warp_id == 1 and lane_id == 0) {
+        // EP_DEVICE_ASSERT(num_warps_per_group > 1 and num_warp_groups < 15);
+        if (sub_warp_id == 0 and lane_id == 0) {
             auto start_time = clock64();
             uint64_t wait_recv_cost = 0;
             if (not is_rank_masked(mask_buffer_ptr, src_rank)) {
@@ -395,12 +454,14 @@ LOW_LATENCY_DISPATCH_RECV:
                 num_recv_tokens = -1;
             // Mask rank if timeout
             if (wait_recv_cost > LEGACY_NUM_TIMEOUT_CYCLES) {
+#ifdef ENABLE_TIMEOUT_CHECK
                 printf("Warning: DeepEP timeout for dispatch receive, rank %d, local_expert_idx %d, src_rank %d\n",
                        rank,
                        local_expert_idx,
                        src_rank);
                 if (mask_buffer_ptr == nullptr)
                     trap();
+#endif
                 atomicExch(mask_buffer_ptr + src_rank, 1);
             }
 
@@ -416,7 +477,12 @@ LOW_LATENCY_DISPATCH_RECV:
             if (dispatch_wait_recv_cost_stats != nullptr)
                 atomicAdd(reinterpret_cast<unsigned long long*>(dispatch_wait_recv_cost_stats + src_rank), wait_recv_cost);
         }
+#if USE_MUSA
+        unsigned phase_id = bars[warp_group_id].arrive();
+        bars[warp_group_id].wait(phase_id);
+#else
         asm volatile("bar.sync %0, %1;" ::"r"(warp_group_id + 2), "r"(num_warps_per_group * 32));
+#endif
         num_recv_tokens = shared_num_recv_tokens[warp_group_id];
         recv_token_begin_idx = shared_recv_token_begin_idx[warp_group_id];
 
@@ -426,14 +492,14 @@ LOW_LATENCY_DISPATCH_RECV:
             // Copy source info
             const auto src_src_idx = reinterpret_cast<int*>(rdma_recv_x_uint8 + i * num_bytes_per_msg);
             if (lane_id == 0)
-                recv_src_info[recv_token_begin_idx + i] = ld_nc_global(src_src_idx);
+                recv_src_info[recv_token_begin_idx + i] = ld_normal(src_src_idx);
             __syncwarp();
 
             // Copy data
             // NOTES: only 2 load iterations for 7K hidden with 7 unrolls
             const auto src_data = reinterpret_cast<int4*>(reinterpret_cast<uint8_t*>(src_src_idx) + sizeof(int4));
             const auto dst_data = recv_x_int4 + (recv_token_begin_idx + i) * hidden_int4;
-            UNROLLED_WARP_COPY(7, lane_id, hidden_int4, dst_data, src_data, ld_nc_global, st_na_global);
+            UNROLLED_WARP_COPY(7, lane_id, hidden_int4, dst_data, src_data, ld_normal, st_na_global);
 
             // Copy scales
             if constexpr (kUseFP8) {
@@ -447,13 +513,13 @@ LOW_LATENCY_DISPATCH_RECV:
                 if (lane_id < num_scales) {
                     const auto pack_idx = lane_id / num_elems_per_pack;
                     const auto elem_idx = lane_id % num_elems_per_pack;
-                    auto scale = extract_required_scale_format<kUseUE8M0>(ld_nc_global(src_scales + lane_id));
+                    auto scale = extract_required_scale_format<kUseUE8M0>(ld_normal(src_scales + lane_id));
                     recv_x_scales[token_idx * token_stride + pack_idx * pack_stride + elem_idx] = scale;
                 }
                 if (lane_id + 32 < num_scales) {
                     const auto pack_idx = (lane_id + 32) / num_elems_per_pack;
                     const auto elem_idx = (lane_id + 32) % num_elems_per_pack;
-                    auto scale = extract_required_scale_format<kUseUE8M0>(ld_nc_global(src_scales + lane_id + 32));
+                    auto scale = extract_required_scale_format<kUseUE8M0>(ld_normal(src_scales + lane_id + 32));
                     recv_x_scales[token_idx * token_stride + pack_idx * pack_stride + elem_idx] = scale;
                 }
             }
@@ -490,14 +556,14 @@ void dispatch(void* packed_recv_x,
               int num_device_sms,
               cudaStream_t stream,
               int phases) {
-    constexpr int kNumMaxTopK = 11;
+    constexpr int kNumMaxTopK = 16;
     const int num_warp_groups = ceil_div(num_experts, num_device_sms);
     const int num_warps_per_group = 32 / num_warp_groups;
     EP_HOST_ASSERT(num_warp_groups > 0 and num_warps_per_group > 0);
     EP_HOST_ASSERT(kNumMaxTopK + 1 <= num_warp_groups * num_warps_per_group);
 
     const auto num_warps = num_warp_groups * num_warps_per_group;
-    const auto num_sms = ceil_div(num_experts, num_warp_groups);
+    const auto num_sms = (phases & LEGACY_LOW_LATENCY_SEND_PHASE) ? num_device_sms : ceil_div(num_experts, num_warp_groups);
     EP_HOST_ASSERT(num_topk <= kNumMaxTopK);
 
     // Workspace checks
@@ -509,13 +575,36 @@ void dispatch(void* packed_recv_x,
     if (use_ue8m0)
         EP_HOST_ASSERT(round_scale and "UE8M0 SF requires `round_scale=True`");
 
+    // force smallNumExperts = false for better performance in 5.3.0
+#define GET_FUNC_FOR_EXPERTS(kUseFP8, kUseUE8M0, kHidden, kNumWarpGroups)    \
+    dispatch_func = num_experts > NUM_MAX_EXPERTS_SHARED ?                   \
+        (dispatch<kUseFP8, kUseUE8M0, kHidden, kNumWarpGroups, false>) :     \
+        (dispatch<kUseFP8, kUseUE8M0, kHidden, kNumWarpGroups, false>)
+
+#define GET_FUNC_FOR_GROUPS(kUseFP8, kUseUE8M0, kHidden)                         \
+    if (num_warp_groups <= 6) {                                                  \
+        GET_FUNC_FOR_EXPERTS(kUseFP8, kUseUE8M0, kHidden, 6);                    \
+    } else if (num_warp_groups <= 16) {                                          \
+        GET_FUNC_FOR_EXPERTS(kUseFP8, kUseUE8M0, kHidden, 16);                   \
+    } else if (num_warp_groups <= NUM_MAX_WARP_GROUPS) {                         \
+        GET_FUNC_FOR_EXPERTS(kUseFP8, kUseUE8M0, kHidden, NUM_MAX_WARP_GROUPS);  \
+    } else {                                                                     \
+        EP_HOST_ASSERT(false && "Unsupported num_experts->num_warp_groups");     \
+    }
+
+#define GET_FUNC_FOR_FP8(kHidden)                          \
+    auto dispatch_func = dispatch<false, false, kHidden>;  \
+    if (use_fp8 and use_ue8m0) {                           \
+        GET_FUNC_FOR_GROUPS(true, true, kHidden);          \
+    } else if (use_fp8 and not use_ue8m0) {                \
+        GET_FUNC_FOR_GROUPS(true, false, kHidden);         \
+    } else {                                               \
+        GET_FUNC_FOR_GROUPS(false, false, kHidden);        \
+    }
+
 #define DISPATCH_LAUNCH_CASE(hidden)                         \
     {                                                        \
-        auto dispatch_func = dispatch<false, false, hidden>; \
-        if (use_fp8 and not use_ue8m0)                       \
-            dispatch_func = dispatch<true, false, hidden>;   \
-        if (use_fp8 and use_ue8m0)                           \
-            dispatch_func = dispatch<true, true, hidden>;    \
+        GET_FUNC_FOR_FP8(hidden)                             \
         LAUNCH_KERNEL(&cfg,                                  \
                       dispatch_func,                         \
                       packed_recv_x,                         \
@@ -548,7 +637,7 @@ void dispatch(void* packed_recv_x,
     }                                                        \
     break
 
-    SETUP_LAUNCH_CONFIG(num_sms, num_warps * 32, stream);
+    SETUP_LAUNCH_CONFIG(num_sms, 1024, stream);
     SWITCH_HIDDEN(DISPATCH_LAUNCH_CASE);
 #undef DISPATCH_LAUNCH_CASE
 }
@@ -711,7 +800,7 @@ __forceinline__ __device__ void decode_and_accumulate(
     }
 }
 
-template <bool kUseLogFMT, int kHidden, int kNumMaxTopk, int kNumMaxUnrolls>
+template <bool kUseLogFMT, int kHidden, int kNumMaxTopk, int kNumMaxUnrolls, bool smallNumExperts = false>
 __global__ __launch_bounds__(1024, 1) void combine(void* combined_x,
                                                    void* rdma_recv_x,
                                                    int* rdma_recv_flag,
@@ -737,15 +826,28 @@ __global__ __launch_bounds__(1024, 1) void combine(void* combined_x,
                                                    int num_warps_per_group,
                                                    int phases,
                                                    bool zero_copy) {
-    const auto sm_id = __shfl_sync(0xffffffff, static_cast<int>(blockIdx.x), 0);
-    const auto num_sms = __shfl_sync(0xffffffff, static_cast<int>(gridDim.x), 0);
+    const auto sm_id = static_cast<int>(blockIdx.x);
+    const auto num_sms = static_cast<int>(gridDim.x);
     const auto thread_id = static_cast<int>(threadIdx.x);
-    const auto num_threads = __shfl_sync(0xffffffff, static_cast<int>(blockDim.x), 0);
-    const auto warp_id = __shfl_sync(0xffffffff, thread_id / 32, 0), lane_id = get_lane_id();
+    const auto num_threads = static_cast<int>(blockDim.x);
+    const auto warp_id = thread_id / 32, lane_id = get_lane_id();
+    const auto num_warps = blockDim.x / 32;
+    const auto num_expert_warps = num_warp_groups * num_warps_per_group;
+    const bool is_expert_warp = warp_id < num_expert_warps;
     const auto num_local_experts = num_experts / num_ranks;
     const auto warp_group_id = warp_id / num_warps_per_group;
     const auto sub_warp_id = warp_id % num_warps_per_group;
     const auto responsible_expert_idx = sm_id * num_warp_groups + warp_group_id;
+
+    __shared__ nvshmemi_ibgda_device_qp_t shared_qp_arr[NUM_MAX_EXPERTS_SHARED];
+    if constexpr (smallNumExperts) {
+        for (int expert_id = thread_id; expert_id < num_experts; expert_id += blockDim.x) {
+            memcpy_global2shared(shared_qp_arr + expert_id,
+                                 ibgda_get_rc(expert_id / num_local_experts, expert_id % num_local_experts),
+                                 1);
+        }
+        __syncthreads_lm();
+    }
 
     extern __shared__ __align__(1024) uint8_t smem_buffer[];
 
@@ -766,31 +868,28 @@ __global__ __launch_bounds__(1024, 1) void combine(void* combined_x,
     EP_STATIC_ASSERT(kHidden % 128 == 0, "Invalid hidden");
     constexpr int kNumDivisions = kHidden / 128;
     constexpr int kNumMetaBytes = kNumDivisions * sizeof(nv_bfloat162);
-    constexpr size_t num_bytes_per_slot = kHidden * sizeof(nv_bfloat16) + kNumMetaBytes;
+    constexpr size_t num_bytes_per_slot = align_up<size_t>(kHidden * sizeof(nv_bfloat16) + kNumMetaBytes, LEGACY_NUM_BUFFER_ALIGNMENT_BYTES);
     EP_STATIC_ASSERT(num_bytes_per_slot % sizeof(int4) == 0, "Invalid vectorization");
 
     // Sending phase
     if ((phases & LEGACY_LOW_LATENCY_SEND_PHASE) == 0)
         goto LOW_LATENCY_COMBINE_RECV;
 
-    // Clean up next buffer
-    if (sm_id == 0 and warp_group_id == 0 and sub_warp_id == 0) {
-        #pragma unroll
-        for (int i = lane_id; i < num_next_clean_int; i += 32)
-            next_clean[i] = 0;
-
-        // Notify before executing `int_p`
-        __syncwarp();
-        if (lane_id == 0)
-            atomic_add_release_global(atomic_clean_flag, num_experts);
+    // Clean up next buffer that the dst_rank would signal for the first sm for each dst ranks, to notify before issuing finishing flag
+    if (is_expert_warp and responsible_expert_idx < num_experts and sub_warp_id == 0 and lane_id == 0) {
+        const auto dispatch_src_rank = responsible_expert_idx / num_local_experts;
+        const auto local_expert_idx = responsible_expert_idx % num_local_experts;
+        next_clean[local_expert_idx * num_ranks + dispatch_src_rank] = 0;
+        if (sm_id == 0 and warp_group_id == 0)
+            next_clean[num_experts] = 0;
     }
 
     // Issue IBGDA sends
-    if (responsible_expert_idx < num_experts) {
+    if (is_expert_warp and responsible_expert_idx < num_experts) {
         const auto dst_rank = responsible_expert_idx / num_local_experts;
         const auto local_expert_idx = responsible_expert_idx % num_local_experts;
         const auto global_expert_idx = rank * num_local_experts + local_expert_idx;
-        const auto layout = __ldg(layout_range + local_expert_idx * num_ranks + dst_rank);
+        const auto layout = ldg(layout_range + local_expert_idx * num_ranks + dst_rank);
         const auto local_x =
             static_cast<const int4*>(x) + local_expert_idx * num_ranks * num_max_dispatch_tokens_per_rank * hidden_bf16_int4;
         const auto local_src_info = src_info + local_expert_idx * num_ranks * num_max_dispatch_tokens_per_rank;
@@ -839,7 +938,7 @@ __global__ __launch_bounds__(1024, 1) void combine(void* combined_x,
                 const auto rdma_send_x_vec_row = reinterpret_cast<uint8_t*>(rdma_send_type_row);
 
                 // Copy directly to local rank, or copy to buffer and issue RDMA
-                const auto src_idx = __shfl_sync(0xffffffff, __ldg(local_src_info + token_idx), 0);
+                const auto src_idx = ldg(local_src_info + token_idx);
                 const auto buf_ptr = reinterpret_cast<int64_t>(rdma_send_x_vec_row);
                 const auto dst_ptr = reinterpret_cast<uint64_t>(rdma_recv_x) +
                     (global_expert_idx * num_max_dispatch_tokens_per_rank + src_idx) * num_bytes_per_slot;
@@ -851,7 +950,9 @@ __global__ __launch_bounds__(1024, 1) void combine(void* combined_x,
                     const auto cpy_src_int4_ptr = zero_copy ? reinterpret_cast<int4*>(buf_ptr) : x_int4;
                     const auto cpy_dst_int4_ptr =
                         dst_p2p_ptr == 0 ? reinterpret_cast<int4*>(buf_ptr) : reinterpret_cast<int4*>(dst_p2p_ptr);
-
+#if USE_MUSA
+                    UNROLLED_WARP_COPY(1, lane_id, hidden_bf16_int4, cpy_dst_int4_ptr, cpy_src_int4_ptr, ld_normal, st_na_global);
+#else
                     // Prefetch
                     if (elect_one_sync())
                         tma_load_and_arrive(0, cpy_src_int4_ptr, get_num_tma_bytes(0));
@@ -903,31 +1004,51 @@ __global__ __launch_bounds__(1024, 1) void combine(void* combined_x,
                     // Flush all stores
                     tma_store_wait<0>();
                     __syncwarp();
+#endif
                 }
 
                 // Issue RDMA
                 // NOTES: for zero-copy mode, we assume the data is already in the send buffer
-                if (dst_p2p_ptr == 0)
-                    nvshmemi_ibgda_put_nbi_warp(dst_ptr, buf_ptr, num_send_bytes, dst_rank, local_expert_idx, lane_id, token_idx - offset);
+                if (dst_p2p_ptr == 0) {
+                  if constexpr (smallNumExperts)
+                      nvshmemi_ibgda_put_nbi_warp(dst_ptr, buf_ptr, num_send_bytes, dst_rank, local_expert_idx, lane_id, token_idx - offset,
+                                                  &shared_qp_arr[responsible_expert_idx]);
+                  else
+                      nvshmemi_ibgda_put_nbi_warp(dst_ptr, buf_ptr, num_send_bytes, dst_rank, local_expert_idx, lane_id, token_idx - offset);
+                }
             }
         }
 
         // Put the finishing flag
-        EP_DEVICE_ASSERT(num_warps_per_group > 1 and num_warp_groups < 16);
+        // EP_DEVICE_ASSERT(num_warps_per_group > 1 and num_warp_groups < 16);
+#if USE_MUSA
+    }
+    __syncthreads_lm();
+    if (is_expert_warp and responsible_expert_idx < num_experts) {
+        const auto dst_rank = responsible_expert_idx / num_local_experts;
+        const auto local_expert_idx = responsible_expert_idx % num_local_experts;
+        const auto global_expert_idx = rank * num_local_experts + local_expert_idx;
+        uint64_t** full_barriers = nullptr;
+        constexpr int kNumStages = 0;
+#else
         asm volatile("bar.sync %0, %1;" ::"r"(warp_group_id + 1), "r"(num_warps_per_group * 32));
-        if (sub_warp_id == 1 and lane_id == 0) {
-            while (ld_acquire_global(atomic_clean_flag) == 0)
-                ;
+#endif
+        if (sub_warp_id == 0 and lane_id == 0) {
             auto dst_ptr = reinterpret_cast<uint64_t>(rdma_recv_flag + global_expert_idx);
             auto dst_p2p_ptr = nvshmemi_get_p2p_ptr(dst_ptr, rank, dst_rank);
             if (not is_rank_masked(mask_buffer_ptr, dst_rank)) {
                 if (dst_p2p_ptr == 0) {
-                    nvshmemi_ibgda_amo_nonfetch_add(reinterpret_cast<int*>(dst_ptr), 1, dst_rank, local_expert_idx);
+                    if constexpr (smallNumExperts)
+                        nvshmemi_ibgda_amo_nonfetch_add_one_shot(reinterpret_cast<int*>(dst_ptr), 1, dst_rank, local_expert_idx, &shared_qp_arr[responsible_expert_idx]);
+                    else
+                        nvshmemi_ibgda_amo_nonfetch_add(reinterpret_cast<int*>(dst_ptr), 1, dst_rank, local_expert_idx);
                 } else {
-                    st_release_sys_global(reinterpret_cast<int*>(dst_p2p_ptr), 1);
+                    *reinterpret_cast<int*>(dst_p2p_ptr) = 1;
                 }
             }
-            atomic_add_release_global(atomic_clean_flag, -1);
+#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ == 320)
+        __threadfence_system();
+#endif
         }
         __syncwarp();
 
@@ -945,8 +1066,8 @@ LOW_LATENCY_COMBINE_RECV:
         return;
 
     // Wait all ranks to arrive
-    if (responsible_expert_idx < num_experts) {
-        EP_DEVICE_ASSERT(num_warps_per_group > 1);
+    if (is_expert_warp and responsible_expert_idx < num_experts) {
+        // EP_DEVICE_ASSERT(num_warps_per_group > 1);
         if (sub_warp_id == 0 and lane_id == 0) {
             const auto src_rank = responsible_expert_idx / num_local_experts;
             auto start_time = clock64();
@@ -959,12 +1080,14 @@ LOW_LATENCY_COMBINE_RECV:
             }
             // Mask rank if timeout
             if (wait_recv_cost > LEGACY_NUM_TIMEOUT_CYCLES) {
+#ifdef ENABLE_TIMEOUT_CHECK
                 printf("Warning: DeepEP timeout for combine receive, rank %d, local_expert_idx %d, src_rank %d\n",
                        rank,
                        responsible_expert_idx % num_local_experts,
                        src_rank);
                 if (mask_buffer_ptr == nullptr)
                     trap();
+#endif
                 atomicExch(mask_buffer_ptr + src_rank, 1);
             }
 
@@ -973,8 +1096,12 @@ LOW_LATENCY_COMBINE_RECV:
             }
         }
     }
-    cg::this_grid().sync();
-
+    {
+        int *sync_buffer = rdma_recv_flag + num_experts;
+        grid_barrier(num_sms, sync_buffer);
+    }
+    // cg::this_grid().sync();
+#if !USE_MUSA
     // Reassign warp groups
     constexpr int kMaxNumGroups = 2;
     const int num_decode_warps = hidden_bf16_int4_pad / (kNumRecvUnrolls * 32);
@@ -1135,6 +1262,54 @@ LOW_LATENCY_COMBINE_RECV:
             }
         }
     }
+#else
+    for (int hidden_idx = thread_id; hidden_idx < hidden_bf16_int4; hidden_idx += num_threads) {
+        for (int token_idx = sm_id; token_idx < num_combined_tokens; token_idx += num_sms) {
+            // Read top-k indices and weights
+            int reg_topk_idx[kNumMaxTopk];
+            float reg_topk_weights[kNumMaxTopk];
+            #pragma unroll
+            for (int i = 0; i < kNumMaxTopk; ++ i) {
+                reg_topk_idx[i] = i < num_topk ? static_cast<int>(ldg(topk_idx + token_idx * num_topk + i)) : -1;
+                reg_topk_weights[i] = i < num_topk ? __ldg(topk_weights + token_idx * num_topk + i) : -1;
+            }
+
+            float combined_values[kNumElemsPerInt4] = {0.0f};
+            #pragma unroll
+            for (int i = 0; i < kNumMaxTopk; ++ i) if (reg_topk_idx[i] >= 0) {
+                // Read from sources
+                auto rdma_buffer_type = reinterpret_cast<const int*>(static_cast<uint8_t*>(rdma_recv_x) + (reg_topk_idx[i] * num_max_dispatch_tokens_per_rank + token_idx) * num_bytes_per_slot);
+                auto rdma_buffer_row = reinterpret_cast<const uint8_t*>(rdma_buffer_type);
+
+                // Reduce
+                //  auto x_vec = ld_normal(reinterpret_cast<const int4*>(rdma_buffer_row) + hidden_idx);
+                int4 x_vec = __lsu_ld_cache_hint((reinterpret_cast<const int4*>(rdma_buffer_row) + hidden_idx), 4, 2, 0, 0);
+                const auto x_bf16 = reinterpret_cast<mt_bfloat16*>(&x_vec);
+                combined_values[0] += static_cast<float>(x_bf16[0]) * reg_topk_weights[i];
+                combined_values[1] += static_cast<float>(x_bf16[1]) * reg_topk_weights[i];
+                combined_values[2] += static_cast<float>(x_bf16[2]) * reg_topk_weights[i];
+                combined_values[3] += static_cast<float>(x_bf16[3]) * reg_topk_weights[i];
+                combined_values[4] += static_cast<float>(x_bf16[4]) * reg_topk_weights[i];
+                combined_values[5] += static_cast<float>(x_bf16[5]) * reg_topk_weights[i];
+                combined_values[6] += static_cast<float>(x_bf16[6]) * reg_topk_weights[i];
+                combined_values[7] += static_cast<float>(x_bf16[7]) * reg_topk_weights[i];
+            }
+
+            // Write results
+            int4& combined_int4 = *reinterpret_cast<int4*>(combined_values);
+            auto combined_bf16 = reinterpret_cast<mt_bfloat16*>(&combined_values);
+            combined_bf16[0] = static_cast<mt_bfloat16>(combined_values[0]);
+            combined_bf16[1] = static_cast<mt_bfloat16>(combined_values[1]);
+            combined_bf16[2] = static_cast<mt_bfloat16>(combined_values[2]);
+            combined_bf16[3] = static_cast<mt_bfloat16>(combined_values[3]);
+            combined_bf16[4] = static_cast<mt_bfloat16>(combined_values[4]);
+            combined_bf16[5] = static_cast<mt_bfloat16>(combined_values[5]);
+            combined_bf16[6] = static_cast<mt_bfloat16>(combined_values[6]);
+            combined_bf16[7] = static_cast<mt_bfloat16>(combined_values[7]);
+            (static_cast<int4*>(combined_x) + token_idx * hidden_bf16_int4)[hidden_idx] = combined_int4; // asm correct
+        }
+    }
+#endif
 }
 
 void combine(void* combined_x,
@@ -1163,14 +1338,14 @@ void combine(void* combined_x,
              cudaStream_t stream,
              int phases,
              bool zero_copy) {
-    constexpr int kNumMaxTopk = 11;
+    constexpr int kNumMaxTopk = 16;
     const int num_warp_groups = ceil_div(num_experts, num_device_sms);
     const int num_warps_per_group = 32 / num_warp_groups;
     const int num_recv_per_sm = ceil_div(num_combined_tokens, num_device_sms);
     EP_HOST_ASSERT(num_warp_groups > 0 and num_warps_per_group > 0 and num_recv_per_sm >= 0);
 
     const auto num_warps = num_warp_groups * num_warps_per_group;
-    const auto num_sms =
+    const auto num_sms = (phases & LEGACY_LOW_LATENCY_SEND_PHASE) ? num_device_sms :
         max(ceil_div(num_experts, num_warp_groups), num_recv_per_sm == 0 ? 1 : ceil_div(num_combined_tokens, num_recv_per_sm));
 
     // Check workspace
@@ -1197,10 +1372,11 @@ void combine(void* combined_x,
     // Total requirement
     const int smem_size = max(smem_send_size, smem_recv_size);
 
+    // force smallNumExperts = false for better performance in 5.3.0
 #define COMBINE_LAUNCH_CASE(hidden)                                                                                                \
     {                                                                                                                              \
-        auto combine_func =                                                                                                        \
-            use_logfmt ? combine<true, hidden, kNumMaxTopk, kNumMaxUnrolls> : combine<false, hidden, kNumMaxTopk, kNumMaxUnrolls>; \
+        auto combine_func = num_experts > NUM_MAX_EXPERTS_SHARED ?                                                                 \
+          combine<false, hidden, kNumMaxTopk, kNumMaxUnrolls, false> : combine<false, hidden, kNumMaxTopk, kNumMaxUnrolls, false>; \
         SET_SHARED_MEMORY_FOR_TMA(combine_func);                                                                                   \
         LAUNCH_KERNEL(&cfg,                                                                                                        \
                       combine_func,                                                                                                \
@@ -1232,7 +1408,7 @@ void combine(void* combined_x,
     }                                                                                                                              \
     break
 
-    SETUP_LAUNCH_CONFIG(num_sms, num_warps * 32, stream);
+    SETUP_LAUNCH_CONFIG(num_sms, 1024, stream);
     SWITCH_HIDDEN(COMBINE_LAUNCH_CASE);
 #undef COMBINE_LAUNCH_CASE
 }
@@ -1272,7 +1448,7 @@ void update_mask_buffer(int* mask_buffer_ptr, int rank, bool mask, cudaStream_t 
 template <int kNumThreads>
 __launch_bounds__(kNumThreads, 1) __global__ void clean_mask_buffer(int* mask_buffer_ptr, int num_ranks) {
     auto thread_id = static_cast<int>(threadIdx.x);
-    #pragma unroll
+    // #pragma unroll
     for (int i = thread_id; i < num_ranks; i += kNumThreads)
         mask_buffer_ptr[i] = 0;
 }

@@ -26,12 +26,15 @@ struct NCCLGin {
     __device__ __forceinline__
     NCCLGin(const ncclDevComm_t& nccl_dev_comm, const ncclWindow_t& nccl_window,
             const int& qp_idx = 0,
-            const ncclGinResourceSharingMode& resource_sharing_mode = NCCL_GIN_RESOURCE_SHARING_GPU):
+            const ncclGinResourceSharingMode& resource_sharing_mode = NCCL_GIN_RESOURCE_SHARING_GPU,
+            const void* local_window_base = nullptr):
         nccl_dev_comm(nccl_dev_comm), nccl_window(nccl_window),
         gin(ncclGin(nccl_dev_comm, qp_idx, resource_sharing_mode)),
         team_world(ncclTeamWorld(nccl_dev_comm)), team_lsa(ncclTeamLsa(nccl_dev_comm)), team_rail(ncclTeamRail(nccl_dev_comm)) {
         // TODO: what if we only have 1 NVLink rank
-        lsa_base_ptr = reinterpret_cast<uint64_t>(ncclGetLsaPointer(nccl_window, 0, team_lsa.rank));
+        lsa_base_ptr = local_window_base != nullptr
+            ? reinterpret_cast<uint64_t>(local_window_base)
+            : reinterpret_cast<uint64_t>(ncclGetLsaPointer(nccl_window, 0, team_lsa.rank));
     }
 
     template <typename team_t>
@@ -109,13 +112,15 @@ struct NCCLGin {
             EP_DEVICE_ASSERT((not std::is_same_v<team_t, ncclTeamTagLsa>));
             EP_DEVICE_ASSERT((std::is_same_v<dtype_t, int64_t>) or (std::is_same_v<dtype_t, uint64_t>));
             // TODO(NCCL): support all dtypes
+#if MCCL_VERSION_CODE >= MCCL_VERSION(2, 31, 0)
             gin.signal(TEAM_WORLD_RAIL(), dst_rank_idx,
-                       ncclGin_VASignalAdd(nccl_window, reinterpret_cast<int64_t>(sym_ptr) - lsa_base_ptr, static_cast<uint64_t>(value)),
+                       ncclGin_VASignalAdd{nccl_window, reinterpret_cast<int64_t>(sym_ptr) - lsa_base_ptr, static_cast<uint64_t>(value)},
                        ncclCoopThread(),
                        ncclGin_None(),
                        cuda::thread_scope_thread,
                        cuda::thread_scope_device,
                        ncclGinOptFlagsDefault | extra_options);
+#endif
         }
     }
 
@@ -128,6 +133,7 @@ struct NCCLGin {
     __device__ __forceinline__
     void get(void* src_ptr, void* dst_ptr, const int& num_bytes, const int& src_rank_idx,
              const int& extra_options = 0) const {
+#if MCCL_VERSION_CODE >= MCCL_VERSION(2, 31, 0)
         IS_TEAM_WORLD_RAIL({
             gin.get(
                 TEAM_WORLD_RAIL(),
@@ -141,6 +147,21 @@ struct NCCLGin {
                 segment_t()
             );
         });
+#else
+        IS_TEAM_WORLD_RAIL({
+            gin.get(
+                TEAM_WORLD_RAIL(),
+                src_rank_idx,
+                nccl_window, reinterpret_cast<int64_t>(src_ptr) - lsa_base_ptr,
+                nccl_window, reinterpret_cast<int64_t>(dst_ptr) - lsa_base_ptr,
+                num_bytes,
+                coop_t(),
+                ncclGin_None(),
+                cuda::thread_scope_thread,
+                cuda::thread_scope_device
+            );
+        });
+#endif
     }
 
     template <typename coop_t = ncclCoopThread>
@@ -153,6 +174,7 @@ struct NCCLGin {
     __device__ __forceinline__
     void flush_async(const int& src_rank_idx, ncclGinRequest_t* request,
                      const int& extra_options = 0) const {
+#if MCCL_VERSION_CODE >= MCCL_VERSION(2, 31, 0)
         IS_TEAM_WORLD_RAIL({
             gin.flushAsync(
                 TEAM_WORLD_RAIL(),
@@ -162,6 +184,16 @@ struct NCCLGin {
                 ncclGinOptFlagsDefault | extra_options
             );
         });
+#else
+        IS_TEAM_WORLD_RAIL({
+            gin.flushAsync(
+                TEAM_WORLD_RAIL(),
+                src_rank_idx,
+                request,
+                coop_t()
+            );
+        });
+#endif
     }
 
     template <typename team_t, typename remote_action_t>
@@ -180,6 +212,7 @@ struct NCCLGin {
              const remote_action_t& remote_action = remote_action_t()) const {
         // NOTES: local or NVLink put will also go through NIC via this API
         IS_TEAM_WORLD_RAIL({
+#if MCCL_VERSION_CODE >= MCCL_VERSION(2, 31, 0)
             gin.put(TEAM_WORLD_RAIL(),
                     dst_rank_idx,
                     // TODO: can we don't repeat the window?
@@ -194,6 +227,21 @@ struct NCCLGin {
                     cuda::thread_scope_thread,
                     cuda::thread_scope_device,
                     ncclGinOptFlagsDefault | extra_options);
+#else
+            gin.put(TEAM_WORLD_RAIL(),
+                    dst_rank_idx,
+                    // TODO: can we don't repeat the window?
+                    // TODO: can we pass raw pointers?
+                    nccl_window, reinterpret_cast<int64_t>(recv_sym_ptr) - lsa_base_ptr,
+                    nccl_window, reinterpret_cast<int64_t>(send_sym_ptr) - lsa_base_ptr,
+                    num_bytes,
+                    remote_action,
+                    ncclGin_None(),
+                    ncclCoopThread(),
+                    ncclGin_None(),
+                    cuda::thread_scope_thread,
+                    cuda::thread_scope_device);
+#endif
         });
     }
 
@@ -206,6 +254,7 @@ struct NCCLGin {
             ptx::st_relaxed_sys(dst_ptr, value);
         } else {
             EP_DEVICE_ASSERT((not std::is_same_v<team_t, ncclTeamTagLsa>));
+#if MCCL_VERSION_CODE >= MCCL_VERSION(2, 31, 0)
             gin.putValue(TEAM_WORLD_RAIL(),
                          dst_rank_idx,
                          nccl_window, reinterpret_cast<int64_t>(sym_ptr) - lsa_base_ptr,
@@ -216,6 +265,17 @@ struct NCCLGin {
                          cuda::thread_scope_thread,
                          cuda::thread_scope_device,
                          ncclGinOptFlagsDefault | extra_options);
+#else
+            gin.putValue(TEAM_WORLD_RAIL(),
+                         dst_rank_idx,
+                         nccl_window, reinterpret_cast<int64_t>(sym_ptr) - lsa_base_ptr,
+                         value,
+                         ncclGin_None(),
+                         ncclCoopThread(),
+                         ncclGin_None(),
+                         cuda::thread_scope_thread,
+                         cuda::thread_scope_device);
+#endif
         }
     }
 

@@ -11,12 +11,14 @@ namespace deep_ep {
 static void* get_driver_handle() {
     static void* handle = nullptr;
     if (handle == nullptr) {
-        handle = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+        handle = dlopen("libmusa.so.1", RTLD_LAZY | RTLD_LOCAL);
         EP_HOST_ASSERT(handle != nullptr and "Failed to load CUDA driver `libcuda.so.1`");
     }
     return handle;
 }
 
+#define EP_STRINGIFY_IMPL(x) #x
+#define EP_STRINGIFY(x) EP_STRINGIFY_IMPL(x)
 // Macro to define wrapper functions named `lazy_cu{API name}`
 #define DECL_LAZY_CUDA_DRIVER_FUNCTION(name) \
 template <typename... Args> \
@@ -24,7 +26,7 @@ static auto lazy_##name(Args&&... args) -> decltype(name(args...)) { \
     using FuncType = decltype(&name); \
     static FuncType func = nullptr; \
     if (func == nullptr) { \
-        func = reinterpret_cast<FuncType>(dlsym(get_driver_handle(), #name)); \
+        func = reinterpret_cast<FuncType>(dlsym(get_driver_handle(), EP_STRINGIFY(name))); \
         EP_HOST_ASSERT(func != nullptr and "Failed to load CUDA driver API"); \
     } \
     return func(std::forward<decltype(args)>(args)...); \

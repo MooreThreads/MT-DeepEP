@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cuda.h>
+#include <atomic>
 #include <filesystem>
 #include <type_traits>
 #include <deep_ep/common/exception.cuh>
@@ -9,6 +10,10 @@
 #include "no_ref.hpp"
 
 namespace deep_ep::jit {
+
+#if defined(MUSART_VERSION)
+inline std::atomic<bool> process_exit_cleanup{false};
+#endif
 
 template <typename arg_t>
 static void* get_kernel_arg_ptr(arg_t& arg) {
@@ -104,6 +109,11 @@ static KernelHandle load_kernel(const std::filesystem::path& cubin_path, const s
 
 static void unload_library(const LibraryHandle& library) {
     const auto error = lazy_cuModuleUnload(library);
+#if defined(MUSART_VERSION)
+    // Do not hide a missing current context during normal execution.
+    if (error == CUDA_ERROR_INVALID_CONTEXT and process_exit_cleanup.load(std::memory_order_relaxed))
+        return;
+#endif
     EP_HOST_ASSERT(error == CUDA_SUCCESS or error == CUDA_ERROR_DEINITIALIZED);
 }
 
@@ -129,6 +139,7 @@ static LaunchConfigHandle construct_launch_config(const KernelHandle& kernel,
     config.attrs = attrs;
     config.numAttrs = 0;
 
+#if 0
     // Cooperative launch
     if (cooperative) {
         auto& attr = attrs[config.numAttrs ++];
@@ -152,6 +163,7 @@ static LaunchConfigHandle construct_launch_config(const KernelHandle& kernel,
         attr.id = CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
         attr.value.programmaticStreamSerializationAllowed = 1;
     }
+#endif
     return config;
 }
 

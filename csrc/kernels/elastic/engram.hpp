@@ -27,13 +27,22 @@ public:
         // Parameters
         jit::NoRefPtr nccl_dev_comm;
         ncclWindow_t nccl_window;
+        void* window_base;
         void* storage;
         void* fetched;
         int* indices;
         ncclGinRequest_t* last_gin_requests;
         sf_pack_t* sf_table; sf_pack_t* fetched_sf;
         int sf_token_stride; int sf_hidden_stride;
+        ncclWindow_t sf_window;
+        void* sf_base;
+        int num_sf_shards;
         int num_tokens;
+        const int* rep_index;
+        char* cache_hit;
+        const unsigned long long* cache_keys;
+        const void* cache_rows;
+        int cache_mask;
 
         jit::LaunchArgs launch_args;
     };
@@ -69,27 +78,32 @@ static void __instantiate_kernel() {{
     static void launch_impl(const jit::KernelHandle& kernel, const jit::LaunchConfigHandle& config, Args args) {
         EP_CUDA_UNIFIED_CHECK(jit::launch_kernel(
             kernel, config,
-            args.nccl_dev_comm, args.nccl_window,
+            args.nccl_dev_comm, args.nccl_window, args.window_base,
             args.storage, args.fetched,
             args.indices,
             args.last_gin_requests,
             args.sf_table, args.fetched_sf,
             args.sf_token_stride, args.sf_hidden_stride,
-            args.num_tokens
+            args.sf_window, args.sf_base, args.num_sf_shards,
+            args.num_tokens, args.rep_index, args.cache_hit,
+            args.cache_keys, args.cache_rows, args.cache_mask
         ));
     }
 };
 
 static void launch_engram_fetch(const jit::NoRefPtr& nccl_dev_comm, const ncclWindow_t& nccl_window,
-                                void* storage, void* fetched,
+                                void* window_base, void* storage, void* fetched,
                                 int* indices,
                                 ncclGinRequest_t* last_gin_requests,
                                 void* sf_table, void* fetched_sf,
                                 const int& sf_token_stride, const int& sf_hidden_stride,
+                                const ncclWindow_t& sf_window, void* sf_base, const int& num_sf_shards,
                                 const int& num_entries_per_rank,
                                 const int& hidden, const int& elem_size, const int& num_sf_packs,
                                 const int& num_entries_per_token,
                                 const int& num_tokens,
+                                const int* rep_index, char* cache_hit,
+                                const unsigned long long* cache_keys, const void* cache_rows, const int& cache_mask,
                                 const int& num_scaleout_ranks, const int& num_scaleup_ranks,
                                 const int64_t& num_cpu_bytes_per_rank,
                                 const int& num_qps,
@@ -110,6 +124,7 @@ static void launch_engram_fetch(const jit::NoRefPtr& nccl_dev_comm, const ncclWi
         .allow_hybrid_mode = allow_hybrid_mode,
         .nccl_dev_comm = nccl_dev_comm,
         .nccl_window = nccl_window,
+        .window_base = window_base,
         .storage = storage,
         .fetched = fetched,
         .indices = indices,
@@ -118,7 +133,15 @@ static void launch_engram_fetch(const jit::NoRefPtr& nccl_dev_comm, const ncclWi
         .fetched_sf = static_cast<sf_pack_t*>(fetched_sf),
         .sf_token_stride = sf_token_stride,
         .sf_hidden_stride = sf_hidden_stride,
+        .sf_window = sf_window,
+        .sf_base = sf_base,
+        .num_sf_shards = num_sf_shards,
         .num_tokens = num_tokens,
+        .rep_index = rep_index,
+        .cache_hit = cache_hit,
+        .cache_keys = cache_keys,
+        .cache_rows = cache_rows,
+        .cache_mask = cache_mask,
         .launch_args = jit::LaunchArgs(num_qps, kNumEngramFetchThreads)};
     const auto code = EngramFetchRuntime::generate(args);
     const auto runtime = jit::compiler->build("engram_fetch", code);
@@ -134,6 +157,7 @@ public:
 
         jit::NoRefPtr nccl_dev_comm;
         ncclWindow_t nccl_window;
+        void* window_base;
         ncclGinRequest_t* last_gin_requests;
 
         jit::LaunchArgs launch_args;
@@ -160,7 +184,7 @@ static void __instantiate_kernel() {{
     static void launch_impl(const jit::KernelHandle& kernel, const jit::LaunchConfigHandle& config, Args args) {
         EP_CUDA_UNIFIED_CHECK(jit::launch_kernel(
             kernel, config,
-            args.nccl_dev_comm, args.nccl_window,
+            args.nccl_dev_comm, args.nccl_window, args.window_base,
             args.last_gin_requests
         ));
     }
@@ -168,6 +192,7 @@ static void __instantiate_kernel() {{
 
 static void launch_engram_fetch_wait(ncclGinRequest_t* last_gin_requests,
                                      const jit::NoRefPtr& nccl_dev_comm, const ncclWindow_t& nccl_window,
+                                     void* window_base,
                                      const int& num_scaleout_ranks, const int& num_scaleup_ranks,
                                      const int& num_qps,
                                      const bool& allow_hybrid_mode,
@@ -181,11 +206,82 @@ static void launch_engram_fetch_wait(ncclGinRequest_t* last_gin_requests,
         .allow_hybrid_mode = allow_hybrid_mode,
         .nccl_dev_comm = nccl_dev_comm,
         .nccl_window = nccl_window,
+        .window_base = window_base,
         .last_gin_requests = last_gin_requests,
         .launch_args = jit::LaunchArgs(num_qps, kNumEngramFetchWaitThreads)};
     const auto code = EngramFetchWaitRuntime::generate(args);
     const auto runtime = jit::compiler->build("engram_fetch_wait", code);
     EngramFetchWaitRuntime::launch(runtime, args, stream);
+}
+
+template <int kKind>
+class EngramPlanRuntime final : public jit::LaunchRuntime<EngramPlanRuntime<kKind>> {
+public:
+    struct Args {
+        const int* indices;
+        int* rep;
+        unsigned long long* slots;
+        char* hit;
+        void* cache_rows;
+        void* fetched;
+        int n;
+        int hidden_bytes;
+        int mask;
+        int layer;
+        jit::LaunchArgs launch_args;
+    };
+
+    static std::string generate_impl(const Args& args) {
+        (void)args;
+        return fmt::format(R"(
+#include <deep_ep/impls/engram_plan.cuh>
+
+using namespace deep_ep::elastic;
+
+static void __instantiate_kernel() {{
+    auto ptr = reinterpret_cast<void*>(&engram_plan_impl<{}>);
+}}
+)", kKind);
+    }
+
+    static void launch_impl(const jit::KernelHandle& kernel, const jit::LaunchConfigHandle& config, Args args) {
+        EP_CUDA_UNIFIED_CHECK(jit::launch_kernel(
+            kernel, config,
+            args.indices, args.rep, args.slots, args.hit, args.cache_rows, args.fetched,
+            args.n, args.hidden_bytes, args.mask, args.layer
+        ));
+    }
+};
+
+static int engram_plan_blocks(const int n) {
+    const int blocks = (n + 255) / 256;
+    return blocks > 0 ? (blocks < 1024 ? blocks : 1024) : 1;
+}
+
+template <int kKind>
+static void launch_engram_plan_kind(const int* indices, int* rep, unsigned long long* slots,
+                                    char* hit, void* cache_rows, void* fetched, const int n,
+                                    const int hidden_bytes, const int mask, const int layer,
+                                    const at::cuda::CUDAStream& stream) {
+    const typename EngramPlanRuntime<kKind>::Args args = {
+        .indices = indices, .rep = rep, .slots = slots, .hit = hit,
+        .cache_rows = cache_rows, .fetched = fetched,
+        .n = n, .hidden_bytes = hidden_bytes, .mask = mask, .layer = layer,
+        .launch_args = jit::LaunchArgs(engram_plan_blocks(n), 256)};
+    const auto code = EngramPlanRuntime<kKind>::generate(args);
+    const auto runtime = jit::compiler->build(fmt::format("engram_plan_{}", kKind), code);
+    EngramPlanRuntime<kKind>::launch(runtime, args, stream);
+}
+
+static void launch_engram_plan(const int kind, const int* indices, int* rep, unsigned long long* slots,
+                               char* hit, void* cache_rows, void* fetched, const int n, const int hidden_bytes,
+                               const int mask, const int layer, const at::cuda::CUDAStream& stream) {
+    if (kind == 0)
+        launch_engram_plan_kind<0>(indices, rep, slots, hit, cache_rows, fetched, n, hidden_bytes, mask, layer, stream);
+    else if (kind == 1)
+        launch_engram_plan_kind<1>(indices, rep, slots, hit, cache_rows, fetched, n, hidden_bytes, mask, layer, stream);
+    else
+        launch_engram_plan_kind<2>(indices, rep, slots, hit, cache_rows, fetched, n, hidden_bytes, mask, layer, stream);
 }
 
 }  // namespace deep_ep::elastic

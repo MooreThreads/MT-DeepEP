@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdio>
+
 #include <deep_ep/common/exception.cuh>
 
 #include "../utils/lazy_init.hpp"
@@ -28,13 +30,16 @@ public:
             int device_idx, rate;
             CUDA_RUNTIME_CHECK(cudaGetDevice(&device_idx));
             CUDA_RUNTIME_CHECK(cudaDeviceGetAttribute(&rate, cudaDevAttrClockRate, device_idx));
-            cached_clock_rate = static_cast<int64_t>(rate) * 1000ll;
+            constexpr int64_t kFallbackClockHz = 2000000000LL;
+            cached_clock_rate = rate > 0 ? static_cast<int64_t>(rate) * 1000LL : kFallbackClockHz;
+            if (rate <= 0)
+                std::fprintf(stderr, "[DeepEP] device %d reported clock rate %d kHz; using 2 GHz for timeout\n", device_idx, rate);
         }
         return cached_clock_rate;
     }
 
     int get_num_smem_bytes() {
-        return static_cast<int>(get_prop()->sharedMemPerBlockOptin);
+        return static_cast<int>(get_prop()->sharedMemPerBlockOptin - 2048);
     }
 
     int get_num_sms() {

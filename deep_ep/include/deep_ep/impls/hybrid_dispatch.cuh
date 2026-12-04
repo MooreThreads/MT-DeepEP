@@ -19,11 +19,11 @@ template <bool kDoCPUSync,
           int kNumMaxTokensPerRank,
           int kNumExperts, int kNumTopk, int kExpertAlignment,
           int kNumQPs, int64_t kNumTimeoutCycles,
+          int kScaleoutUpdateInterval = 12,
           int kNumScaleupRanksPerLane = math::constexpr_ceil_div(kNumScaleupRanks, 32),
           int kNumChannelsPerSM = kNumScaleoutWarps,
           int kNumChannels = kNumScaleoutWarps * kNumSMs,
           int kNumMaxTokensPerChannel = math::constexpr_ceil_div(kNumMaxTokensPerRank, kNumChannels),
-          int kScaleoutUpdateInterval = 6,
           int kNumSlotsPerForwardChunk = kScaleoutUpdateInterval,
           int kNumRanks = kNumScaleoutRanks * kNumScaleupRanks,
           int kNumNotifyThreads = kNumNotifyWarps * 32,
@@ -71,6 +71,7 @@ hybrid_dispatch_impl(
 
     // Named barrier indices
     constexpr int kNotifyBarrierIndex = 1;
+    ptx::named_barrier_init<kNumNotifyThreads>(kNotifyBarrierIndex);
 
     // NCCL Gin handle
     // Each warp is a channel
@@ -84,7 +85,7 @@ hybrid_dispatch_impl(
         gin, workspace_layout, scaleout_rank_idx, scaleup_rank_idx, sm_idx, thread_idx);
 
     // The golden layout during the whole process for both scale-out and forward warps
-    const auto token_layout = layout::TokenLayout(kNumHiddenBytes, kNumSFPacks * sizeof(sf_pack_t), kNumTopk, true);
+    const auto token_layout = layout::TokenLayout(kNumHiddenBytes, kNumSFPacks * sizeof(sf_pack_t), kNumTopk, true, nullptr, true);
     const auto tma_buffer = layout::BufferLayout<true>(token_layout, kNumScaleoutWarps + kNumForwardWarps, 1,
             math::advance_ptr<int>(smem, kNumSmemBytesForNotify)).get_rank_buffer(warp_idx - kNumNotifyWarps).get_token_buffer(0);
 
@@ -100,8 +101,12 @@ hybrid_dispatch_impl(
     ptx::arrival_phase phase = 0;
     const auto mbarrier_ptr = tma_buffer.get_mbarrier_ptr();
     if (warp_idx >= kNumNotifyWarps and ptx::elect_one_sync())
-        ptx::mbarrier_init_with_fence(mbarrier_ptr, 1);
+        ptx::hybrid_mbarrier_init_with_fence(mbarrier_ptr, 1);
+#if USE_MUSA && EP_HYBRID_MUSA_TME
+    __syncthreads();
+#else
     __syncwarp();
+#endif
 
     // Different warp roles
     if (warp_idx < kNumNotifyWarps) {
@@ -186,6 +191,8 @@ hybrid_dispatch_impl(
                     workspace_layout.get_scaleout_expert_count_ptr<true>(dst_scaleout_rank_idx),
                     kNumExpertsPerScaleout * sizeof(int), dst_scaleout_rank_idx);
             }
+            __syncwarp();
+            gin.flush<ncclCoopWarp>();
             __syncwarp();
 
             // Util functions to get metadata from scale-out peers
@@ -335,6 +342,9 @@ hybrid_dispatch_impl(
         // Channel metadata maintenance
         EP_STATIC_ASSERT(kNumScaleoutRanks <= 32, "Invalid number of scale-out ranks");
         int stored_scaleout_tail = 0, stored_old_scaleout_tail = 0;
+#if USE_MUSA && EP_HYBRID_MUSA_TME
+        int posted_scaleout_tail = 0;
+#endif
         const auto update_scaleout_tail = [&](const bool& finish_flag = false) {
             if (lane_idx < kNumScaleoutRanks and
                 (stored_scaleout_tail >= stored_old_scaleout_tail + kScaleoutUpdateInterval or finish_flag)) {
@@ -358,7 +368,7 @@ hybrid_dispatch_impl(
             // Issue TMA load
             const auto token_i64_idx = static_cast<int64_t>(token_idx);
             if (ptx::elect_one_sync()) {
-                ptx::tma_load_1d(tma_buffer.get_hidden_ptr(), math::advance_ptr(x, token_i64_idx * kNumHiddenBytes),
+                ptx::hybrid_load_1d<true>(tma_buffer.get_hidden_ptr(), math::advance_ptr(x, token_i64_idx * kNumHiddenBytes),
                                  mbarrier_ptr, kNumHiddenBytes);
             }
             __syncwarp();
@@ -405,7 +415,7 @@ hybrid_dispatch_impl(
             // Add source metadata (rank index and token index)
             if (ptx::elect_one_sync())
                 *tma_buffer.get_src_token_global_idx_ptr() = rank_idx * kNumMaxTokensPerRank + token_idx;
-            ptx::tma_store_fence();
+            ptx::hybrid_smem_store_fence();
             __syncwarp();
 
             // Deduplicate ranks and assign slots
@@ -414,6 +424,16 @@ hybrid_dispatch_impl(
                 stored_scaleout_tail, stored_dst_scaleout_rank_idx >= 0 ? stored_dst_scaleout_rank_idx : 0);
             if (ptx::deduplicate(stored_dst_scaleout_rank_idx, lane_idx) and stored_dst_scaleout_rank_idx >= 0)
                 stored_dst_slot_idx = stored_old_slot_idx;
+
+            auto send_token_idx = token_idx;
+#if USE_MUSA && EP_HYBRID_MUSA_TME
+            if constexpr (kNumScaleoutRanks == 2) {
+                constexpr int kChannelCapacity = kNumMaxTokensPerRank / kNumChannels;
+                constexpr int kExtraChannels = kNumMaxTokensPerRank % kNumChannels;
+                send_token_idx = channel_idx * kChannelCapacity + std::min(channel_idx, kExtraChannels) +
+                    ptx::exchange(stored_scaleout_tail, 1 - scaleout_rank_idx);
+            }
+#endif
 
             // Update scale-out tail
             const auto scaleout_rank_mask = ptx::reduce_or(stored_dst_scaleout_rank_idx >= 0 ? (1u << stored_dst_scaleout_rank_idx) : 0u);
@@ -426,16 +446,16 @@ hybrid_dispatch_impl(
 
                 // So if no ranks will go by RDMA, we skip the send buffer stores
                 if (scaleout_rank_mask ^ (1 << scaleout_rank_idx)) {
-                    ptx::tma_store_1d(scaleout_send_buffer.get_token_buffer(token_idx).get_base_ptr(),
-                                      tma_buffer.get_base_ptr(), tma_buffer.get_num_bytes<false>());
+                    ptx::hybrid_store_1d(scaleout_send_buffer.get_token_buffer(send_token_idx).get_base_ptr(),
+                                        tma_buffer.get_base_ptr(), tma_buffer.get_num_bytes<false>(), true);
                 }
             }
             __syncwarp();
 
             // Local rank can be bypassed
             if (stored_dst_slot_idx >= 0 and stored_dst_scaleout_rank_idx == scaleout_rank_idx) {
-                ptx::tma_store_1d(scaleout_recv_buffer.get_token_buffer(stored_dst_slot_idx).get_base_ptr(),
-                                  tma_buffer.get_base_ptr(), tma_buffer.get_num_bytes<false>());
+                ptx::hybrid_store_1d(scaleout_recv_buffer.get_token_buffer(stored_dst_slot_idx).get_base_ptr(),
+                                    tma_buffer.get_base_ptr(), tma_buffer.get_num_bytes<false>(), true);
             }
             ptx::tma_store_commit();
             ptx::tma_store_wait();
@@ -445,13 +465,37 @@ hybrid_dispatch_impl(
             preload_next_token(token_idx + kNumChannels);
 
             // Issue IBGDA requests
-            if (stored_dst_slot_idx >= 0 and stored_dst_scaleout_rank_idx != scaleout_rank_idx) {
-                gin.put<ncclTeamTagRail>(
-                        scaleout_recv_buffer.get_token_buffer(stored_dst_slot_idx).get_base_ptr(),
-                        scaleout_send_buffer.get_token_buffer(token_idx).get_base_ptr(),
-                        tma_buffer.get_num_bytes<false>(),
-                        stored_dst_scaleout_rank_idx,
-                        ncclGinOptFlagsAggregateRequests);
+#if USE_MUSA && EP_HYBRID_MUSA_TME
+            if constexpr (kNumScaleoutRanks == 2) {
+                const bool post_pending = stored_scaleout_tail >= posted_scaleout_tail + kScaleoutUpdateInterval or
+                    token_idx + kNumChannels >= num_tokens;
+                if (lane_idx == 1 - scaleout_rank_idx and post_pending) {
+                    const auto pending_tokens = stored_scaleout_tail - posted_scaleout_tail;
+                    if (pending_tokens > 0) {
+                        constexpr int kChannelCapacity = kNumMaxTokensPerRank / kNumChannels;
+                        constexpr int kExtraChannels = kNumMaxTokensPerRank % kNumChannels;
+                        const auto source_slot_idx = channel_idx * kChannelCapacity +
+                            std::min(channel_idx, kExtraChannels) + posted_scaleout_tail;
+                        gin.put<ncclTeamTagRail>(
+                            scaleout_recv_buffer.get_token_buffer(posted_scaleout_tail).get_base_ptr(),
+                            scaleout_send_buffer.get_token_buffer(source_slot_idx).get_base_ptr(),
+                            tma_buffer.get_num_bytes<false>() * pending_tokens,
+                            lane_idx,
+                            ncclGinOptFlagsAggregateRequests);
+                    }
+                    posted_scaleout_tail = stored_scaleout_tail;
+                }
+            } else
+#endif
+            {
+                if (stored_dst_slot_idx >= 0 and stored_dst_scaleout_rank_idx != scaleout_rank_idx) {
+                    gin.put<ncclTeamTagRail>(
+                            scaleout_recv_buffer.get_token_buffer(stored_dst_slot_idx).get_base_ptr(),
+                            scaleout_send_buffer.get_token_buffer(send_token_idx).get_base_ptr(),
+                            tma_buffer.get_num_bytes<false>(),
+                            stored_dst_scaleout_rank_idx,
+                            ncclGinOptFlagsAggregateRequests);
+                }
             }
             __syncwarp();
 
@@ -460,6 +504,9 @@ hybrid_dispatch_impl(
         }
 
         // Flush unflushed tails
+        gin.flush<ncclCoopWarp>();
+        ptx::tma_store_wait();
+        __syncwarp();
         update_scaleout_tail(true);
     } else {
         const int forward_warp_idx = warp_idx - (kNumNotifyWarps + kNumScaleoutWarps);
@@ -539,12 +586,12 @@ hybrid_dispatch_impl(
                 const auto token_buffer = recv_buffer.get_token_buffer(slot_idx);
 
                 // Wait TMA arrival
-                ptx::tma_store_wait();
+                ptx::hybrid_smem_reuse_wait();
                 __syncwarp();
 
                 // TMA load into shared memory
                 if (ptx::elect_one_sync()) {
-                    ptx::tma_load_1d(tma_buffer.get_base_ptr(), token_buffer.get_base_ptr(),
+                    ptx::hybrid_load_1d<true>(tma_buffer.get_base_ptr(), token_buffer.get_base_ptr(),
                                      mbarrier_ptr, token_layout.get_num_bytes<false>());
                     ptx::mbarrier_arrive_and_set_tx(mbarrier_ptr, token_layout.get_num_bytes<false>());
                     ptx::mbarrier_wait_and_flip_phase(mbarrier_ptr, phase);
@@ -571,7 +618,7 @@ hybrid_dispatch_impl(
                 }
                 if (not kReuseSlotIndices and lane_idx < kNumTopk) {
                     tma_buffer.get_linked_list_idx_ptr()[lane_idx] = transform_linked_list_idx(linked_list_idx);
-                    ptx::tma_store_fence();
+                    ptx::hybrid_smem_store_fence();
                 }
                 __syncwarp();
 
@@ -590,13 +637,32 @@ hybrid_dispatch_impl(
                 __syncwarp();
 
                 // Issue TMAs
+#if USE_MUSA && EP_HYBRID_MUSA_TME
+                auto pending_store_mask = ptx::gather(stored_dst_slot_idx >= 0);
+                while (pending_store_mask) {
+                    const auto owner_lane_idx = ptx::get_master_lane_idx(pending_store_mask);
+                    const auto dst_slot_idx = ptx::exchange(stored_dst_slot_idx, owner_lane_idx);
+                    const auto dst_scaleup_rank_idx = ptx::exchange(stored_dst_scaleup_rank_idx, owner_lane_idx);
+                    const auto dst_ptr = gin.get_sym_ptr<ncclTeamTagLsa>(
+                        scaleup_buffer.get_token_buffer(dst_slot_idx).get_base_ptr(), dst_scaleup_rank_idx);
+                    ptx::hybrid_store_1d_warp<true>(
+                        dst_ptr, tma_buffer.get_base_ptr(), tma_buffer.get_num_bytes<false>(),
+                        dst_scaleup_rank_idx == scaleup_rank_idx, lane_idx);
+                    if (ptx::elect_one_sync())
+                        ptx::tma_store_commit();
+                    __syncwarp();
+                    pending_store_mask &= ~(1u << owner_lane_idx);
+                }
+#else
                 if (stored_dst_slot_idx >= 0) {
                     const auto dst_ptr = gin.get_sym_ptr<ncclTeamTagLsa>(
                         scaleup_buffer.get_token_buffer(stored_dst_slot_idx).get_base_ptr(),
                         stored_dst_scaleup_rank_idx);
-                    ptx::tma_store_1d(dst_ptr, tma_buffer.get_base_ptr(), tma_buffer.get_num_bytes<false>());
+                    ptx::hybrid_store_1d(dst_ptr, tma_buffer.get_base_ptr(), tma_buffer.get_num_bytes<false>(),
+                                        stored_dst_scaleup_rank_idx == scaleup_rank_idx);
                     ptx::tma_store_commit();
                 }
+#endif
                 __syncwarp();
 
                 // Add per-scale-up counter
@@ -632,6 +698,11 @@ hybrid_dispatch_impl(
                 __syncwarp();
             }
         }
+
+#if USE_MUSA && EP_HYBRID_MUSA_TME
+        __threadfence_system();
+        __syncwarp();
+#endif
 
         // Assign the source token index part of the metadata into `-1` as an ending mark
         if (not kReuseSlotIndices and ptx::elect_one_sync())

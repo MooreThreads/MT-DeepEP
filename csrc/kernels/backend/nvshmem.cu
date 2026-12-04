@@ -60,14 +60,14 @@ int init(const std::vector<uint8_t>& root_unique_id_val,
     if (team_split_stride > 0 and num_ranks > team_split_stride) {
         EP_HOST_ASSERT(cpu_rdma_team == NVSHMEM_TEAM_INVALID);
         EP_HOST_ASSERT(num_ranks % team_split_stride == 0);
-        EP_HOST_ASSERT(nvshmem_team_split_strided(NVSHMEM_TEAM_WORLD,
-                                                  rank % team_split_stride,
-                                                  team_split_stride,
-                                                  num_ranks / team_split_stride,
-                                                  &cpu_rdma_team_config,
-                                                  0,
-                                                  &cpu_rdma_team) == 0);
-        EP_HOST_ASSERT(cpu_rdma_team != NVSHMEM_TEAM_INVALID);
+        // EP_HOST_ASSERT(nvshmem_team_split_strided(NVSHMEM_TEAM_WORLD,
+        //                                           rank % team_split_stride,
+        //                                           team_split_stride,
+        //                                           num_ranks / team_split_stride,
+        //                                           &cpu_rdma_team_config,
+        //                                           0,
+        //                                           &cpu_rdma_team) == 0);
+        // EP_HOST_ASSERT(cpu_rdma_team != NVSHMEM_TEAM_INVALID);
     }
 
     // Wait all GPUs to get ready
@@ -78,7 +78,7 @@ int init(const std::vector<uint8_t>& root_unique_id_val,
 void finalize() {
     barrier(true);
     if (cpu_rdma_team != NVSHMEM_TEAM_INVALID) {
-        nvshmem_team_destroy(cpu_rdma_team);
+        // nvshmem_team_destroy(cpu_rdma_team);
         cpu_rdma_team = NVSHMEM_TEAM_INVALID;
     }
     nvshmem_finalize();

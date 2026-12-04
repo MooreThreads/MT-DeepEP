@@ -1,11 +1,12 @@
 import argparse
 import os
-import torch
+import torch, torch_musa
 import torch.distributed as dist
 
 import deep_ep
 from deep_ep.utils.envs import init_dist, dist_print
 from deep_ep.utils.math import per_token_cast_to_fp8
+from deep_ep.utils.refs import equal_values
 from deep_ep.utils.testing import bench_kineto
 
 
@@ -20,7 +21,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     # 1 QP uses 1 SM
     num_qps = args.num_qps
     if num_qps == 0:
-        num_qps = torch.cuda.get_device_properties('cuda').multi_processor_count
+        num_qps = torch.musa.get_device_properties('musa').multi_processor_count
 
     # Allocate buffer
     dist_print(f'Config:\n'
@@ -37,7 +38,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         allow_hybrid_mode=args.allow_hybrid_mode, allow_multiple_reduction=False)
 
     # Write buffer: each rank writes its own local storage into the NCCL window
-    local_bf16 = torch.randn((args.num_entries, args.hidden), dtype=torch.bfloat16, device='cuda')
+    local_bf16 = torch.randn((args.num_entries, args.hidden), dtype=torch.bfloat16, device='musa')
     local_sf = None
     if args.use_fp8:
         local_storage, local_sf = per_token_cast_to_fp8(local_bf16)
@@ -47,18 +48,18 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     # Replicate the scaling factors so any rank can fetch any entry's factors locally
     sf = None
     if args.use_fp8:
-        sf = torch.empty((num_ranks * args.num_entries, local_sf.shape[1]), dtype=local_sf.dtype, device='cuda')
+        sf = torch.empty((num_ranks * args.num_entries, local_sf.shape[1]), dtype=local_sf.dtype, device='musa')
         dist.all_gather_into_tensor(sf, local_sf, group)
 
     buffer.engram_write(local_storage, sf=sf)
 
     # Generate random indices to fetch
     indices = torch.randint(0, num_ranks * args.num_entries,
-                            (args.num_tokens, args.num_entries_per_token), device='cuda', dtype=torch.int)
+                            (args.num_tokens, args.num_entries_per_token), device='musa', dtype=torch.int)
 
     # Correctness check
     if not args.skip_check:
-        global_storage = torch.empty((num_ranks * args.num_entries, args.hidden), dtype=dtype, device='cuda')
+        global_storage = torch.empty((num_ranks * args.num_entries, args.hidden), dtype=dtype, device='musa')
         dist.all_gather_into_tensor(global_storage, local_storage, group)
         ref_data = global_storage[indices.view(-1)].view(args.num_tokens, -1)
         ref_sf = sf[indices.view(-1)].view(args.num_tokens, -1) if args.use_fp8 else None
@@ -66,7 +67,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         for use_tma_aligned_col_major_sf in (False, True) if args.use_fp8 else (False,):
             data, fetched_sf = buffer.engram_fetch(indices,
                                                    use_tma_aligned_col_major_sf=use_tma_aligned_col_major_sf)()
-            assert torch.equal(ref_data, data), 'data mismatch'
+            assert equal_values(ref_data, data).all(), 'data mismatch'
             if args.use_fp8:
                 assert torch.equal(ref_sf, fetched_sf), f'fp8 scaling-factor mismatch ({use_tma_aligned_col_major_sf=})'
 

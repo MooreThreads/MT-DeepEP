@@ -21,6 +21,22 @@ namespace deep_ep::legacy {
 EP_STATIC_ASSERT(NVSHMEMI_IBGDA_MIN_QP_DEPTH >= 64, "Invalid QP minimum depth");
 
 __device__ static __forceinline__ uint64_t HtoBE64(uint64_t x) {
+#if USE_MUSA
+    // Byte-swap each 32-bit half and then swap the halves.
+    // Avoids b64 mov1 which mtxas cannot handle.
+    uint32_t lo = static_cast<uint32_t>(x);
+    uint32_t hi = static_cast<uint32_t>(x >> 32);
+    uint32_t new_lo, new_hi;
+    asm volatile(".mtx\n"
+        ".reg .b32 ign;\n"
+        "permute3 %0.b32, %1.b32, ign.b32, 0x0123;\n"
+        : "=R"(new_lo) : "R"(hi));
+    asm volatile(".mtx\n"
+        ".reg .b32 ign;\n"
+        "permute3 %0.b32, %1.b32, ign.b32, 0x0123;\n"
+        : "=R"(new_hi) : "R"(lo));
+    return (static_cast<uint64_t>(new_hi) << 32) | static_cast<uint64_t>(new_lo);
+#else
     uint64_t ret;
     asm("{\n\t"
         ".reg .b32 ign;\n\t"
@@ -36,16 +52,25 @@ __device__ static __forceinline__ uint64_t HtoBE64(uint64_t x) {
         : "=l"(ret)
         : "l"(x));
     return ret;
+#endif
 }
 
 __device__ static __forceinline__ uint32_t HtoBE32(uint32_t x) {
     uint32_t ret;
+#if USE_MUSA
+    ret = x;
+    asm volatile(".mtx\n"
+        ".reg .b32 ign;\n"
+        "permute3 %0.b32, %1.b32, ign.b32, 0x0123;\n"
+        : "=R"(ret) : "R"(x));
+#else
     asm("{\n\t"
         ".reg .b32 ign;\n\t"
         "prmt.b32 %0, %1, ign, 0x0123;\n\t"
         "}"
         : "=r"(ret)
         : "r"(x));
+#endif
     return ret;
 }
 
@@ -53,6 +78,15 @@ __device__ static __forceinline__ uint16_t HtoBE16(uint16_t x) {
     // TODO: simplify PTX using 16-bit instructions
     auto a = static_cast<uint32_t>(x);
     uint32_t d;
+#if USE_MUSA
+    d = a;
+    asm volatile(".mtx\n"
+        ".reg .b32 ign;\n"
+        "mov1 ign.b32, 0x0;\n"
+        "permute3 %0.b32, %1.b32, ign.b32, 0x4401;\n"
+        : "=R"(d)
+        : "R"(a));
+#else
     asm volatile(
         "{\n\t"
         ".reg .b32 mask;\n\t"
@@ -63,6 +97,7 @@ __device__ static __forceinline__ uint16_t HtoBE16(uint16_t x) {
         "}"
         : "=r"(d)
         : "r"(a));
+#endif
     return static_cast<uint16_t>(d);
 }
 
@@ -81,8 +116,7 @@ __device__ static __forceinline__ nvshmemi_ibgda_device_state_t* ibgda_get_state
 __device__ static __forceinline__ nvshmemi_ibgda_device_qp_t* ibgda_get_rc(int pe, int id) {
     auto state = ibgda_get_state();
     const auto num_rc_per_pe = ibgda_get_state()->num_rc_per_pe;
-    return &state->globalmem
-                .rcs[pe * num_rc_per_pe * state->num_devices_initialized + id % (num_rc_per_pe * state->num_devices_initialized)];
+    return &state->globalmem.rcs[pe * num_rc_per_pe + id % num_rc_per_pe];
 }
 
 __device__ static __forceinline__ void ibgda_lock_acquire(int* lock) {
@@ -105,6 +139,18 @@ __device__ static __forceinline__ void ibgda_update_dbr(nvshmemi_ibgda_device_qp
     __be32 dbrec_val;
     __be32* dbrec_ptr = qp->tx_wq.dbrec;
 
+#if USE_MUSA
+    // This is equivalent to `WRITE_ONCE(dbrec_ptr, HtoBE32(dbrec_head & 0xffff))`
+    asm volatile(".mtx\n"
+        ".reg .b32 dbrec_head_16b;\n"
+        ".reg .b32 ign;\n"
+        "lop2.and dbrec_head_16b.b32, %1.b32, 0xffff;\n"
+        "permute3 %0.b32, dbrec_head_16b.b32, ign.b32, 0x0123;\n"
+        : "=R"(dbrec_val)
+        : "R"(dbrec_head));
+    __threadfence_system_noflush();
+    atomicExch(dbrec_ptr, dbrec_val);
+#else
     // This is equivalent to `WRITE_ONCE(dbrec_ptr, HtoBE32(dbrec_head & 0xffff))`
     asm("{\n\t"
         ".reg .b32 dbrec_head_16b;\n\t"
@@ -115,6 +161,7 @@ __device__ static __forceinline__ void ibgda_update_dbr(nvshmemi_ibgda_device_qp
         : "=r"(dbrec_val)
         : "r"(dbrec_head));
     st_na_release(dbrec_ptr, dbrec_val);
+#endif
 }
 
 __device__ static __forceinline__ void ibgda_ring_db(nvshmemi_ibgda_device_qp_t* qp, uint16_t prod_idx) {
@@ -122,7 +169,9 @@ __device__ static __forceinline__ void ibgda_ring_db(nvshmemi_ibgda_device_qp_t*
     ibgda_ctrl_seg_t ctrl_seg = {.opmod_idx_opcode = HtoBE32(prod_idx << 8), .qpn_ds = HtoBE32(qp->qpn << 8)};
 
     EP_STATIC_ASSERT(sizeof(decltype(&ctrl_seg)) == sizeof(uint64_t), "");
-    st_na_release(bf_ptr, *(reinterpret_cast<uint64_t*>(&ctrl_seg)));
+    // st_na_release(bf_ptr, *(reinterpret_cast<uint64_t*>(&ctrl_seg)));
+    __threadfence_system_noflush();
+    atomicExch((unsigned long long *)bf_ptr, *(reinterpret_cast<uint64_t*>(&ctrl_seg)));
 }
 
 __device__ static __forceinline__ void ibgda_post_send(nvshmemi_ibgda_device_qp_t* qp, uint64_t new_prod_idx) {
@@ -134,8 +183,9 @@ __device__ static __forceinline__ void ibgda_post_send(nvshmemi_ibgda_device_qp_
 
     old_prod_idx = atomicMax(reinterpret_cast<unsigned long long int*>(&mvars->tx_wq.prod_idx), new_prod_idx);
     if (new_prod_idx > old_prod_idx) {
-        ibgda_update_dbr(qp, new_prod_idx);
-        ibgda_ring_db(qp, new_prod_idx);
+        // TODO(hongwei.liu): Figure out nics that need to update doorbell record
+        // ibgda_update_dbr(qp, new_prod_idx);
+        deep_ep::legacy::ibgda_ring_db(qp, new_prod_idx);
     }
     ibgda_lock_release(&mvars->post_send_lock);
 }
@@ -149,11 +199,16 @@ __device__ static __forceinline__ void ibgda_submit_requests(nvshmemi_ibgda_devi
     nvshmemi_ibgda_device_qp_management_t* mvars = &qp->mvars;
     uint64_t new_wqe_idx = base_wqe_idx + num_wqes;
 
-    // WQE writes must be finished first
-    __threadfence();
-
     unsigned long long int* ready_idx =
         (unsigned long long int*)(state->use_async_postsend ? qp->tx_wq.prod_idx : &mvars->tx_wq.ready_head);
+
+    // WQE writes must be finished first
+#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ == 310)
+    if (state->nic_buf_on_gpumem)
+        __threadfence_system_noflush();
+    else
+#endif
+        __threadfence_system();
 
     // Wait for prior WQE slots to be filled first
     while (atomicCAS(ready_idx, base_wqe_idx, new_wqe_idx) != base_wqe_idx)
@@ -161,9 +216,56 @@ __device__ static __forceinline__ void ibgda_submit_requests(nvshmemi_ibgda_devi
 
     // Always post, not in batch
     if (!state->use_async_postsend) {
-        constexpr int kNumRequestInBatch = 4;
-        if (kAlwaysDoPostSend or (message_idx + 1) % kNumRequestInBatch == 0)
+        // TODO(hongwei.liu): Figure out the best doorbell batch size according to latency perf model
+        if (kAlwaysDoPostSend or (message_idx + 1) % state->num_requests_in_batch == 0)
             ibgda_post_send(qp, new_wqe_idx);
+    }
+}
+
+__device__ static __forceinline__
+void ibgda_post_send(nvshmemi_ibgda_device_qp_t *g_qp, nvshmemi_ibgda_device_qp_t* s_qp, uint64_t new_prod_idx) {
+    nvshmemi_ibgda_device_qp_management_t *mvars = &g_qp->mvars;
+    uint64_t old_prod_idx;
+
+    // Update `prod_idx` before ringing the doorbell, so that we know which index is needed in quiet/fence
+    ibgda_lock_acquire(&mvars->post_send_lock);
+
+    old_prod_idx = atomicMax(reinterpret_cast<unsigned long long int*>(&mvars->tx_wq.prod_idx), new_prod_idx);
+    if (new_prod_idx > old_prod_idx) {
+        // TODO(hongwei.liu): Figure out nics that need to update doorbell record
+        // ibgda_update_dbr(s_qp, new_prod_idx);
+        deep_ep::legacy::ibgda_ring_db(s_qp, new_prod_idx);
+    }
+    ibgda_lock_release(&mvars->post_send_lock);
+}
+
+template <bool kAlwaysDoPostSend>
+__device__ static __forceinline__
+void ibgda_submit_requests(nvshmemi_ibgda_device_qp_t *g_qp, nvshmemi_ibgda_device_qp_t* s_qp, uint64_t base_wqe_idx,
+                           uint32_t num_wqes, int message_idx = 0) {
+    nvshmemi_ibgda_device_qp_management_t *mvars = &g_qp->mvars;
+    uint64_t new_wqe_idx = base_wqe_idx + num_wqes;
+    auto state = ibgda_get_state();
+
+    // Wait for prior WQE slots to be filled first
+    unsigned long long int *ready_idx =
+        (unsigned long long int *)(state->use_async_postsend ? s_qp->tx_wq.prod_idx
+                                                             : &mvars->tx_wq.ready_head);
+    // WQE writes must be finished first
+#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ == 310)
+    if (state->nic_buf_on_gpumem)
+        __threadfence_system_noflush();
+    else
+#endif
+        __threadfence_system();
+
+    while (atomicCAS(ready_idx, base_wqe_idx, new_wqe_idx) != base_wqe_idx);
+
+    // Always post, not in batch
+    if (!state->use_async_postsend) {
+        // TODO(hongwei.liu): Figure out the best doorbell batch size according to latency perf model
+        if (kAlwaysDoPostSend or (message_idx + 1) % state->num_requests_in_batch == 0)
+            ibgda_post_send(g_qp, s_qp, new_wqe_idx);
     }
 }
 
@@ -206,19 +308,17 @@ __device__ static __forceinline__ uint64_t
 ibgda_get_lkey_and_rkey(uint64_t laddr, __be32* lkey, uint64_t raddr, int dst_pe, uint64_t* out_raddr, __be32* out_rkey, uint32_t dev_idx) {
     auto state = ibgda_get_state();
     auto heap_start = reinterpret_cast<uint64_t>(nvshmemi_device_state_d.heap_base);
-    auto log2_cumem_granularity = state->log2_cumem_granularity;
+    auto log2_mumem_granularity = state->log2_mumem_granularity;
 
     // Local key
-    uint64_t idx = ((laddr - heap_start) >> log2_cumem_granularity) * state->num_devices_initialized + dev_idx;
+    uint64_t idx = (laddr - heap_start) >> log2_mumem_granularity;
     auto device_key = state->constmem.lkeys[idx];
     auto lchunk_size = device_key.next_addr - laddr;
     *lkey = device_key.key;
 
     // Remote key
     uint64_t roffset = raddr - heap_start;
-
-    idx = ((roffset >> log2_cumem_granularity) * nvshmemi_device_state_d.npes) * state->num_devices_initialized +
-        dst_pe * state->num_devices_initialized + dev_idx;
+    idx = ((roffset >> log2_mumem_granularity) * nvshmemi_device_state_d.npes) + dst_pe;
     if (idx < NVSHMEMI_IBGDA_MAX_CONST_RKEYS) {
         device_key = state->constmem.rkeys[idx];
     } else {
@@ -237,8 +337,7 @@ __device__ static __forceinline__ void ibgda_get_rkey(uint64_t addr, int dst_pe,
     auto heap_start = reinterpret_cast<uint64_t>(nvshmemi_device_state_d.heap_base);
 
     uint64_t roffset = addr - heap_start;
-    uint64_t idx = ((roffset >> state->log2_cumem_granularity) * nvshmemi_device_state_d.npes * state->num_devices_initialized) +
-        dst_pe * state->num_devices_initialized + dev_idx;
+    uint64_t idx = ((roffset >> state->log2_mumem_granularity) * nvshmemi_device_state_d.npes) + dst_pe;
     nvshmemi_ibgda_device_key_t device_key;
     if (idx < NVSHMEMI_IBGDA_MAX_CONST_RKEYS)
         device_key = state->constmem.rkeys[idx];
@@ -266,16 +365,16 @@ __device__ static __forceinline__ void nvshmemi_ibgda_rma_p(
     __be32 rkey;
     uint64_t raddr;
     auto qp = ibgda_get_rc(dst_pe, qp_id);
-    ibgda_get_rkey(reinterpret_cast<uint64_t>(rptr), dst_pe, &raddr, &rkey, qp->dev_idx);
+    ibgda_get_rkey(reinterpret_cast<uint64_t>(rptr), dst_pe, &raddr, &rkey, 0);
 
     // Write WQEs
     uint64_t base_wqe_idx = ibgda_reserve_wqe_slots(qp, 1);
     void* wqe_ptrs;
-    wqe_ptrs = ibgda_get_wqe_ptr(qp, base_wqe_idx);
+    wqe_ptrs = deep_ep::legacy::ibgda_get_wqe_ptr(qp, base_wqe_idx);
     ibgda_write_rdma_write_inl_wqe(qp, reinterpret_cast<const uint32_t*>(&value), raddr, rkey, base_wqe_idx, &wqe_ptrs, imm);
 
     // Submit requests
-    ibgda_submit_requests<true>(qp, base_wqe_idx, 1);
+    deep_ep::legacy::ibgda_submit_requests<true>(qp, base_wqe_idx, 1);
 }
 
 __device__ static __forceinline__ void ibgda_write_rdma_write_wqe(nvshmemi_ibgda_device_qp_t* qp,
@@ -333,6 +432,53 @@ __device__ static __forceinline__ void ibgda_write_empty_recv_wqe(void* out_wqe)
 }
 
 template <bool kAlwaysDoPostSend = false>
+__device__ static __forceinline__ void
+nvshmemi_ibgda_put_nbi_warp(uint64_t req_rptr, uint64_t req_lptr, size_t bytes, int dst_pe, int qp_id, int lane_id, int message_idx, nvshmemi_ibgda_device_qp_t *s_qp) {
+    // Get lkey and rkey, store them into lanes
+    uint32_t num_wqes = 0;
+    __be32 my_lkey = 0;
+    uint64_t my_laddr = 0;
+    __be32 my_rkey = 0;
+    uint64_t my_raddr = 0;
+    uint64_t my_chunk_size = 0;
+
+    // Decide how many messages (theoretically 3 for maximum)
+    auto remaining_bytes = bytes;
+    while (remaining_bytes > 0) {
+        if (lane_id == num_wqes)
+            my_chunk_size = min(remaining_bytes, ibgda_get_lkey_and_rkey(my_laddr = req_lptr, &my_lkey, req_rptr, dst_pe, &my_raddr, &my_rkey, 0));
+
+        // Move one more message
+        auto chunk_size = __shfl_sync(0xffffffff, my_chunk_size, static_cast<int>(num_wqes));
+        remaining_bytes -= chunk_size;
+        req_lptr += chunk_size;
+        req_rptr += chunk_size;
+        ++ num_wqes;
+    }
+    EP_DEVICE_ASSERT(num_wqes <= 32);
+
+    // Process WQE
+    auto g_qp = ibgda_get_rc(dst_pe, qp_id);
+
+    // base_wqe_idx = ibgda_reserve_wqe_slots(s_qp, num_wqes);
+    uint64_t base_wqe_idx = 0;
+    if (lane_id == 0)
+        base_wqe_idx = ibgda_reserve_wqe_slots(g_qp, num_wqes);
+    base_wqe_idx = __shfl_sync(0xffffffff, base_wqe_idx, 0);
+    if (lane_id < num_wqes) {
+        auto wqe_idx = base_wqe_idx + lane_id;
+        auto wqe_ptr = deep_ep::legacy::ibgda_get_wqe_ptr(s_qp, wqe_idx);
+        ibgda_write_rdma_write_wqe(s_qp, my_laddr, my_lkey, my_raddr, my_rkey, my_chunk_size, wqe_idx, &wqe_ptr);
+    }
+    __syncwarp();
+
+    // Submit
+    if (lane_id == 0)
+        ibgda_submit_requests<kAlwaysDoPostSend>(g_qp, s_qp, base_wqe_idx, num_wqes, message_idx);
+    __syncwarp();
+}
+
+template <bool kAlwaysDoPostSend = false>
 __device__ static __forceinline__ void nvshmemi_ibgda_put_nbi_warp(
     uint64_t req_rptr, uint64_t req_lptr, size_t bytes, int dst_pe, int qp_id, int lane_id, int message_idx) {
     // Get lkey and rkey, store them into lanes
@@ -343,14 +489,12 @@ __device__ static __forceinline__ void nvshmemi_ibgda_put_nbi_warp(
     uint64_t my_raddr = 0;
     uint64_t my_chunk_size = 0;
 
-    auto qp = ibgda_get_rc(dst_pe, qp_id);
-
     // Decide how many messages (theoretically 3 for maximum)
     auto remaining_bytes = bytes;
     while (remaining_bytes > 0) {
         if (lane_id == num_wqes) {
             my_chunk_size = min(remaining_bytes,
-                                ibgda_get_lkey_and_rkey(my_laddr = req_lptr, &my_lkey, req_rptr, dst_pe, &my_raddr, &my_rkey, qp->dev_idx));
+                                ibgda_get_lkey_and_rkey(my_laddr = req_lptr, &my_lkey, req_rptr, dst_pe, &my_raddr, &my_rkey, 0));
         }
 
         // Move one more message
@@ -363,13 +507,14 @@ __device__ static __forceinline__ void nvshmemi_ibgda_put_nbi_warp(
     EP_DEVICE_ASSERT(num_wqes <= 32);
 
     // Process WQE
+    auto qp = ibgda_get_rc(dst_pe, qp_id);
     uint64_t base_wqe_idx = 0;
     if (lane_id == 0)
         base_wqe_idx = ibgda_reserve_wqe_slots(qp, num_wqes);
     base_wqe_idx = __shfl_sync(0xffffffff, base_wqe_idx, 0);
     if (lane_id < num_wqes) {
         auto wqe_idx = base_wqe_idx + lane_id;
-        auto wqe_ptr = ibgda_get_wqe_ptr(qp, wqe_idx);
+        auto wqe_ptr = deep_ep::legacy::ibgda_get_wqe_ptr(qp, wqe_idx);
         ibgda_write_rdma_write_wqe(qp, my_laddr, my_lkey, my_raddr, my_rkey, my_chunk_size, wqe_idx, &wqe_ptr);
     }
     __syncwarp();
@@ -425,6 +570,62 @@ __device__ static __forceinline__ void ibgda_write_amo_add_wqe(nvshmemi_ibgda_de
     st_na_relaxed(reinterpret_cast<int4*>(data_seg_ptr), *reinterpret_cast<int4*>(&data_seg));
 }
 
+__device__ __forceinline__ void nvshmemi_ibgda_amo_nonfetch_add_one_shot(void *rptr, const int& value, int pe, int qp_id, nvshmemi_ibgda_device_qp_t *s_qp) {
+    nvshmemi_ibgda_device_qp_t *g_qp = ibgda_get_rc(pe, qp_id);
+
+    __be32 rkey;
+    uint64_t raddr;
+    ibgda_get_rkey(reinterpret_cast<uint64_t>(rptr), pe, &raddr, &rkey, 0);
+
+    uint64_t my_wqe_idx = ibgda_reserve_wqe_slots(g_qp, 1);
+    void *wqe_ptrs = deep_ep::legacy::ibgda_get_wqe_ptr(s_qp, my_wqe_idx);
+
+    ibgda_write_amo_add_wqe(s_qp, value, reinterpret_cast<uint64_t>(s_qp->ibuf.buf),
+                            s_qp->ibuf.lkey, raddr, rkey, my_wqe_idx, &wqe_ptrs);
+
+    // submit amo request by one-shot
+    nvshmemi_ibgda_device_qp_management_t *mvars = &g_qp->mvars;
+
+    uint64_t new_wqe_idx = my_wqe_idx + 1;
+    auto state = ibgda_get_state();
+
+    unsigned long long int *ready_idx =
+        (unsigned long long int *)(state->use_async_postsend ? s_qp->tx_wq.prod_idx
+                                                             : &mvars->tx_wq.ready_head);
+
+    // WQE writes must be finished first
+#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ == 310)
+    if (state->nic_buf_on_gpumem)
+        __threadfence_system_noflush();
+    else
+#endif
+        __threadfence_system();
+    // *ready_idx = new_wqe_idx;
+    atomicExch(ready_idx, new_wqe_idx);
+
+    // Always post, not in batch
+    if (!state->use_async_postsend) {
+        atomicExch((unsigned long long *)(&mvars->tx_wq.prod_idx), new_wqe_idx);
+        // *reinterpret_cast<unsigned long long int*>(&mvars->tx_wq.prod_idx) = new_wqe_idx;
+
+        auto bf_ptr = reinterpret_cast<uint64_t*>(s_qp->tx_wq.bf);
+        ibgda_ctrl_seg_t ctrl_seg = {
+            .opmod_idx_opcode = HtoBE32(new_wqe_idx << 8),
+            .qpn_ds = HtoBE32(s_qp->qpn << 8)
+        };
+    
+        EP_STATIC_ASSERT(sizeof(decltype(&ctrl_seg)) == sizeof(uint64_t), "");
+
+        // WQE writes and ready idx update must be finished first
+        // We don't need to concern ourselves with the scenario where the ready index is updated
+        // but the WQE hasn't been written, as CQEs will only begin to be consumed after the NIC
+        // doorbell is updated.
+        __threadfence_system_noflush();
+
+        atomicExch((unsigned long long *)bf_ptr, *(reinterpret_cast<uint64_t*>(&ctrl_seg)));
+    }
+}
+
 __device__ __forceinline__ void nvshmemi_ibgda_amo_nonfetch_add(
     void* rptr, const int& value, int pe, int qp_id, bool is_local_copy = false) {
     if (is_local_copy) {
@@ -437,26 +638,31 @@ __device__ __forceinline__ void nvshmemi_ibgda_amo_nonfetch_add(
         ibgda_get_rkey(reinterpret_cast<uint64_t>(rptr), pe, &raddr, &rkey, qp->dev_idx);
 
         uint64_t my_wqe_idx = ibgda_reserve_wqe_slots(qp, 1);
-        void* wqe_ptrs = ibgda_get_wqe_ptr(qp, my_wqe_idx);
+        void* wqe_ptrs = deep_ep::legacy::ibgda_get_wqe_ptr(qp, my_wqe_idx);
 
         ibgda_write_amo_add_wqe(qp, value, reinterpret_cast<uint64_t>(qp->ibuf.buf), qp->ibuf.lkey, raddr, rkey, my_wqe_idx, &wqe_ptrs);
 
-        ibgda_submit_requests<true>(qp, my_wqe_idx, 1);
+        deep_ep::legacy::ibgda_submit_requests<true>(qp, my_wqe_idx, 1);
     }
 }
 
 __device__ __forceinline__ uint64_t nvshmemi_get_p2p_ptr(const uint64_t& ptr, const int& rank, const int& dst_rank) {
     // Local rank, no need for mapping
-    if (rank == dst_rank)
-        return ptr;
-    auto peer_base = __ldg(reinterpret_cast<uint64_t*>(nvshmemi_device_state_d.peer_heap_base_p2p) + dst_rank);
+    uint64_t ret = 0;
 
-    // RDMA connected
-    if (peer_base == 0)
-        return 0;
+    if (rank == dst_rank) {
+        ret = ptr;
+    } else {
+        auto peer_base = __ldg(reinterpret_cast<uint64_t*>(nvshmemi_device_state_d.peer_heap_base_p2p) + dst_rank);
+        if (peer_base != 0) {
+            // MTLink connected
+            ret = peer_base + (ptr - reinterpret_cast<uint64_t>(nvshmemi_device_state_d.heap_base));
+        }
+        // 0 means RDMA connected
+    }
 
     // NVLink P2P is enabled
-    return peer_base + (ptr - reinterpret_cast<uint64_t>(nvshmemi_device_state_d.heap_base));
+    return ret;
 }
 
 // This is a simplified version of NVSHMEM's `ibgda_poll_cq`.

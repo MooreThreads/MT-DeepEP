@@ -76,12 +76,21 @@ __host__ __device__ __forceinline__ std::pair<int, int> get_nvl_clean_meta(int h
     // Return `int32_t` offset and to clean
     EP_STATIC_ASSERT(sizeof(SourceMeta) % sizeof(int) == 0, "Invalid size of `SourceMeta`");
 
+#if USE_MUSA
+    return {
+        (num_nvl_recv_buffer_tokens * (hidden_int4 * sizeof(int4) + num_scales * sizeof(float) + num_topk_idx * sizeof(int) + num_topk_weights * sizeof(float) + sizeof(SourceMeta)) * num_nvl_ranks *
+         num_channels) /
+            sizeof(int),
+        num_nvl_ranks * (2 * num_rdma_ranks + 2) * num_channels,
+    };
+#else
     return {
         (num_nvl_recv_buffer_tokens * get_num_bytes_per_token(hidden_int4, num_scales, num_topk_idx, num_topk_weights) * num_nvl_ranks *
          num_channels) /
             sizeof(int),
         num_nvl_ranks * (2 * num_rdma_ranks + 2) * num_channels,
     };
+#endif
 }
 
 template <bool kLowLatencyMode>
@@ -154,15 +163,15 @@ __global__ void notify_dispatch(const int* num_tokens_per_rank,
 
         // Clean up for later data dispatch
         EP_DEVICE_ASSERT(rdma_recv_num_tokens_mixed.total_bytes <= rdma_clean_offset * sizeof(int));
-        #pragma unroll
+        // #pragma unroll
         for (int i = thread_id; i < rdma_num_int_clean; i += num_threads)
             rdma_buffer_ptr_int[rdma_clean_offset + i] = 0;
 
         // Copy to send buffer
-        #pragma unroll
+        // #pragma unroll
         for (int i = thread_id; i < num_ranks; i += num_threads)
             rdma_recv_num_tokens_mixed.send_buffer(i / LEGACY_NUM_MAX_NVL_PEERS)[i % LEGACY_NUM_MAX_NVL_PEERS] = num_tokens_per_rank[i];
-        #pragma unroll
+        // #pragma unroll
         for (int i = thread_id; i < num_experts; i += num_threads)
             rdma_recv_num_tokens_mixed.send_buffer(i / num_rdma_experts)[LEGACY_NUM_MAX_NVL_PEERS + i % num_rdma_experts] =
                 num_tokens_per_expert[i];
@@ -200,8 +209,10 @@ __global__ void notify_dispatch(const int* num_tokens_per_rank,
         __syncthreads();
 
         // Barrier
-        if (thread_id == 0)
+        if (thread_id == 0) {
             nvshmem_sync_with_same_gpu_idx<kLowLatencyMode>(rdma_team);
+            __threadfence_system();
+        }
         __syncthreads();
 
         // NVL buffers
@@ -218,7 +229,7 @@ __global__ void notify_dispatch(const int* num_tokens_per_rank,
         EP_DEVICE_ASSERT(nvl_reduced_num_tokens_per_expert.total_bytes + nvl_send_num_tokens_per_rank.total_bytes +
                              nvl_send_num_tokens_per_expert.total_bytes <=
                          nvl_clean_offset * sizeof(int));
-        #pragma unroll
+        // #pragma unroll
         for (int i = thread_id; i < nvl_num_int_clean; i += num_threads)
             nvl_buffer_ptr_int[nvl_clean_offset + i] = 0;
 
@@ -255,7 +266,7 @@ __global__ void notify_dispatch(const int* num_tokens_per_rank,
             #pragma unroll
             for (int i = 0; i < kNumRDMARanks; ++i)
                 nvl_send_num_tokens_per_rank.buffer(nvl_rank)[i] = rdma_recv_num_tokens_mixed.recv_buffer(i)[thread_id];
-            #pragma unroll
+            // #pragma unroll
             for (int i = 0; i < num_nvl_experts; ++i)
                 nvl_send_num_tokens_per_expert.buffer(nvl_rank)[i] = nvl_reduced_num_tokens_per_expert[thread_id * num_nvl_experts + i];
         }
@@ -265,7 +276,7 @@ __global__ void notify_dispatch(const int* num_tokens_per_rank,
         EP_DEVICE_ASSERT(num_nvl_experts <= num_threads);
         if (thread_id == 0) {
             int sum = 0;
-            #pragma unroll
+            // #pragma unroll
             for (int i = 0; i < num_ranks; ++i) {
                 int src_rdma_rank = i / LEGACY_NUM_MAX_NVL_PEERS, src_nvl_rank = i % LEGACY_NUM_MAX_NVL_PEERS;
                 sum += nvl_recv_num_tokens_per_rank.buffer(src_nvl_rank)[src_rdma_rank];
@@ -333,7 +344,7 @@ __global__ void notify_dispatch(const int* num_tokens_per_rank,
         __syncthreads();
         if (thread_id == 0) {
             auto prefix_row = rdma_channel_prefix_matrix + dst_rdma_rank * num_channels;
-            #pragma unroll
+            // #pragma unroll
             for (int i = 1; i < num_channels; ++i)
                 prefix_row[i] += prefix_row[i - 1];
         }
@@ -341,7 +352,7 @@ __global__ void notify_dispatch(const int* num_tokens_per_rank,
         EP_STATIC_ASSERT(LEGACY_NUM_MAX_NVL_PEERS <= 32, "Invalid number of NVL peers");
         if (thread_id < LEGACY_NUM_MAX_NVL_PEERS) {
             auto prefix_row = gbl_channel_prefix_matrix + (dst_rdma_rank * LEGACY_NUM_MAX_NVL_PEERS + thread_id) * num_channels;
-            #pragma unroll
+            // #pragma unroll
             for (int i = 1; i < num_channels; ++i)
                 prefix_row[i] += prefix_row[i - 1];
         }
@@ -449,7 +460,7 @@ template <bool kLowLatencyMode,
           int kNumTMABytesPerWarp,
           int kNumDispatchRDMASenderWarps,
           int kNumTopkRDMARanks = get_num_topk_rdma_ranks(kNumRDMARanks)>
-__global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + LEGACY_NUM_MAX_NVL_PEERS) * 32), 1)
+__global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 2 + LEGACY_NUM_MAX_NVL_PEERS) * 32), 1)
     dispatch(int4* recv_x,
              float* recv_x_scales,
              topk_idx_t* recv_topk_idx,
@@ -484,7 +495,7 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + LEGACY_NUM
              int num_max_nvl_chunked_recv_tokens,
              int rank,
              int num_ranks) {
-    enum class WarpRole { kRDMASender, kRDMASenderCoordinator, kRDMAAndNVLForwarder, kForwarderCoordinator, kNVLReceivers };
+    enum class WarpRole { kRDMASender, kRDMASenderCoordinator, kRDMAAndNVLForwarder, kForwarderCoordinator, kNVLReceivers, kNVLReceiversCoordinator };
 
     const auto num_sms = static_cast<int>(gridDim.x);
     const auto sm_id = static_cast<int>(blockIdx.x);
@@ -507,13 +518,15 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + LEGACY_NUM
             return {WarpRole::kRDMASender, -1};
         } else if (warp_id == kNumDispatchRDMASenderWarps) {
             return {WarpRole::kRDMASenderCoordinator, -1};
+        } else if (warp_id == kNumDispatchRDMASenderWarps + 1) {
+            return {WarpRole::kNVLReceiversCoordinator, 0};
         } else {
-            return {WarpRole::kNVLReceivers, (warp_id + channel_id - kNumDispatchRDMASenderWarps) % LEGACY_NUM_MAX_NVL_PEERS};
+            return {WarpRole::kNVLReceivers, (warp_id + channel_id - kNumDispatchRDMASenderWarps - 1) % LEGACY_NUM_MAX_NVL_PEERS};
         }
     }();
     auto warp_role = role_meta.first;
     auto target_rank = role_meta.second;  // Not applicable for RDMA senders
-    EP_DEVICE_ASSERT(num_warps == kNumDispatchRDMASenderWarps + 1 + LEGACY_NUM_MAX_NVL_PEERS);
+    EP_DEVICE_ASSERT(num_warps == kNumDispatchRDMASenderWarps + 2 + LEGACY_NUM_MAX_NVL_PEERS);
 
     // Data checks
     EP_DEVICE_ASSERT(num_topk <= 32);
@@ -537,11 +550,18 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + LEGACY_NUM
     if (warp_role == WarpRole::kRDMAAndNVLForwarder)
         rs_wr_buffer_ptr = buffer_ptrs[nvl_rank], ws_rr_buffer_ptr = buffer_ptrs[target_rank], rs_wr_rank = nvl_rank,
         ws_rr_rank = target_rank;
-    if (warp_role == WarpRole::kNVLReceivers)
+    if (warp_role == WarpRole::kNVLReceivers or warp_role == WarpRole::kNVLReceiversCoordinator)
         rs_wr_buffer_ptr = buffer_ptrs[target_rank], ws_rr_buffer_ptr = buffer_ptrs[nvl_rank], rs_wr_rank = target_rank,
         ws_rr_rank = nvl_rank;
 
     // Allocate buffers
+#if USE_MUSA
+    auto nvl_channel_x = AsymBuffer<int4>(ws_rr_buffer_ptr, num_max_nvl_chunked_recv_tokens * hidden_int4, LEGACY_NUM_MAX_NVL_PEERS, channel_id, num_channels, rs_wr_rank).advance_also(rs_wr_buffer_ptr);
+    auto nvl_channel_src_meta = AsymBuffer<SourceMeta>(ws_rr_buffer_ptr, num_max_nvl_chunked_recv_tokens, LEGACY_NUM_MAX_NVL_PEERS, channel_id, num_channels, rs_wr_rank).advance_also(rs_wr_buffer_ptr);
+    auto nvl_channel_x_scales = AsymBuffer<float>(ws_rr_buffer_ptr, num_max_nvl_chunked_recv_tokens * num_scales, LEGACY_NUM_MAX_NVL_PEERS, channel_id, num_channels, rs_wr_rank).advance_also(rs_wr_buffer_ptr);
+    auto nvl_channel_topk_idx = AsymBuffer<int>(ws_rr_buffer_ptr, num_max_nvl_chunked_recv_tokens * num_topk, LEGACY_NUM_MAX_NVL_PEERS, channel_id, num_channels, rs_wr_rank).advance_also(rs_wr_buffer_ptr);
+    auto nvl_channel_topk_weights = AsymBuffer<float>(ws_rr_buffer_ptr, num_max_nvl_chunked_recv_tokens * num_topk, LEGACY_NUM_MAX_NVL_PEERS, channel_id, num_channels, rs_wr_rank).advance_also(rs_wr_buffer_ptr);
+#else
     auto nvl_channel_x = AsymBuffer<uint8_t>(ws_rr_buffer_ptr,
                                              num_max_nvl_chunked_recv_tokens * num_bytes_per_token,
                                              LEGACY_NUM_MAX_NVL_PEERS,
@@ -549,6 +569,7 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + LEGACY_NUM
                                              num_channels,
                                              rs_wr_rank)
                              .advance_also(rs_wr_buffer_ptr);
+#endif
     auto nvl_channel_prefix_start =
         AsymBuffer<int>(ws_rr_buffer_ptr, kNumRDMARanks, LEGACY_NUM_MAX_NVL_PEERS, channel_id, num_channels, rs_wr_rank)
             .advance_also(rs_wr_buffer_ptr);
@@ -559,12 +580,24 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + LEGACY_NUM
     auto nvl_channel_tail =
         AsymBuffer<int>(ws_rr_buffer_ptr, 1, LEGACY_NUM_MAX_NVL_PEERS, channel_id, num_channels, rs_wr_rank).advance_also(rs_wr_buffer_ptr);
 
+#if USE_MUSA
+    __musa::async_barrier bar_rdma_sender_smem = __musa::async_barrier(1);
+    bar_rdma_sender_smem.init_arrival(kNumDispatchRDMASenderWarps + 1);
+    __musa::async_barrier bar_forwarder_smem = __musa::async_barrier(2);
+    bar_forwarder_smem.init_arrival(LEGACY_NUM_MAX_NVL_PEERS + 1);
+    __musa::async_barrier bar_receiver_smem = __musa::async_barrier(3);
+    bar_receiver_smem.init_arrival(LEGACY_NUM_MAX_NVL_PEERS + 1);
+    __syncthreads_lm();
+#endif
+
     // RDMA sender warp synchronization
     // NOTES: `rdma_send_channel_tail` means the latest released tail
     // NOTES: `rdma_send_channel_window` means the ongoing 32 transactions' status
+    __shared__ volatile int rdma_send_next_token_idx;
     __shared__ int rdma_send_channel_lock[kNumRDMARanks];
     __shared__ int rdma_send_channel_tail[kNumRDMARanks];
     __shared__ uint32_t rdma_send_channel_window[kNumRDMARanks];
+    __shared__ volatile int rdma_send_channel_next_tail[kNumRDMARanks];
     auto sync_rdma_sender_smem = []() { asm volatile("barrier.sync 0, %0;" ::"r"((kNumDispatchRDMASenderWarps + 1) * 32)); };
 
     // TMA stuffs
@@ -582,12 +615,21 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + LEGACY_NUM
     // Forward warp synchronization
     __shared__ volatile int forward_channel_head[LEGACY_NUM_MAX_NVL_PEERS][kNumRDMARanks];
     __shared__ volatile bool forward_channel_retired[LEGACY_NUM_MAX_NVL_PEERS];
+    __shared__ volatile int forward_cached_rdma_tail[kNumRDMARanks];
     auto sync_forwarder_smem = []() { asm volatile("barrier.sync 1, %0;" ::"r"((LEGACY_NUM_MAX_NVL_PEERS + 1) * 32)); };
+
+    // Receiver warp synchronization
+    __shared__ volatile int nvl_cached_tail[LEGACY_NUM_MAX_NVL_PEERS];
+    __shared__ volatile bool nvl_receiver_retired[LEGACY_NUM_MAX_NVL_PEERS];
+    auto sync_receiver_smem = []() { asm volatile("barrier.sync 2, %0;" ::"r"((LEGACY_NUM_MAX_NVL_PEERS + 1) * 32)); };
 
     if (warp_role == WarpRole::kRDMASender) {
         // Get tasks
         int token_start_idx, token_end_idx;
         get_channel_task_range(num_tokens, num_channels, channel_id, token_start_idx, token_end_idx);
+
+        // Clean shared memory
+        (warp_id == 0 and lane_id == 0) ? (rdma_send_next_token_idx = token_start_idx) : 0;
 
         // Send number of tokens in this channel by `-value - 1`
         EP_STATIC_ASSERT(LEGACY_NUM_MAX_NVL_PEERS * 2 + 2 <= 32, "Invalid number of NVL peers");
@@ -623,8 +665,122 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + LEGACY_NUM
                                                   0);
             }
         }
+#if USE_MUSA
+        unsigned phase_id = bar_rdma_sender_smem.arrive();
+        bar_rdma_sender_smem.wait(phase_id);
+#else
         sync_rdma_sender_smem();
+#endif
 
+#if USE_MUSA
+        // Iterate over tokens and copy into buffer
+        int64_t token_idx;
+        int cached_rdma_channel_head = 0, last_rdma_tail_idx = -1;
+        auto send_buffer = lane_id == rdma_rank ? rdma_channel_data.recv_buffer(lane_id) : rdma_channel_data.send_buffer(lane_id);
+        for (token_idx = token_start_idx + warp_id; token_idx < token_end_idx; token_idx += kNumDispatchRDMASenderWarps) {
+            // Read RDMA rank existence
+            uint64_t is_token_in_rank_uint64 = 0;
+            if (lane_id < kNumRDMARanks)
+                is_token_in_rank_uint64 = *reinterpret_cast<const uint64_t*>(is_token_in_rank + token_idx * num_ranks + lane_id * LEGACY_NUM_MAX_NVL_PEERS);
+
+            // Acquire sequential lock
+            while (lane_id == 0 and rdma_send_next_token_idx != token_idx);
+            __syncwarp();
+
+            // Acquire next tail
+            int rdma_tail_idx = -1;
+            if (is_token_in_rank_uint64 != 0) {
+                rdma_tail_idx = rdma_send_channel_next_tail[lane_id] ++;
+                while (rdma_tail_idx - cached_rdma_channel_head >= num_max_rdma_chunked_recv_tokens)
+                    cached_rdma_channel_head = static_cast<int>(ld_volatile_global(rdma_channel_head.buffer(lane_id)));
+            }
+            __syncwarp();
+
+            // Store RDMA head for combine
+            if (lane_id < kNumRDMARanks and not kCachedMode)
+                send_rdma_head[token_idx * kNumRDMARanks + lane_id] = rdma_tail_idx;
+
+            // Update last token tail
+            if (last_rdma_tail_idx >= 0)
+                st_release_cta(const_cast<const int *>(rdma_send_channel_tail + lane_id), last_rdma_tail_idx + 1);
+            last_rdma_tail_idx = rdma_tail_idx;
+
+            // Release sequential lock
+            lane_id == 0 ? (rdma_send_next_token_idx += 1) : 0;
+
+            // Broadcast tails
+            SourceMeta src_meta;
+            int num_topk_ranks = 0, topk_ranks[kNumTopkRDMARanks];
+            void* dst_send_buffers[kNumTopkRDMARanks];
+            #pragma unroll
+            for (int i = 0, slot_idx; i < kNumRDMARanks; ++i)
+                if ((slot_idx = __shfl_sync(0xffffffff, rdma_tail_idx, i)) >= 0) {
+                    slot_idx = slot_idx % num_max_rdma_chunked_recv_tokens;
+                    topk_ranks[num_topk_ranks] = i;
+                    auto recv_is_token_in_rank_uint64 = broadcast(is_token_in_rank_uint64, i);
+                    auto recv_is_token_in_rank_values = reinterpret_cast<const bool*>(&recv_is_token_in_rank_uint64);
+                    if (lane_id == num_topk_ranks)
+                        src_meta = SourceMeta(rdma_rank, recv_is_token_in_rank_values);
+                    dst_send_buffers[num_topk_ranks++] =
+                        reinterpret_cast<uint8_t*>(broadcast(send_buffer, i)) + slot_idx * num_bytes_per_token;
+                }
+            EP_DEVICE_ASSERT(num_topk_ranks <= kNumTopkRDMARanks);
+
+            // Copy `x` into symmetric send buffer
+            auto st_broadcast = [=](const int key, const int4& value) {
+                // #pragma unroll
+                for (int j = 0; j < num_topk_ranks; ++j)
+                    st_na_global(reinterpret_cast<int4*>(dst_send_buffers[j]) + key, value);
+            };
+            UNROLLED_WARP_COPY(5, lane_id, hidden_int4, 0, x + token_idx * hidden_int4, ld_nc_global, st_broadcast);
+            // #pragma unroll
+            for (int i = 0; i < num_topk_ranks; ++i)
+                dst_send_buffers[i] = reinterpret_cast<int4*>(dst_send_buffers[i]) + hidden_int4;
+
+            // Copy source metadata into symmetric send buffer
+            if (lane_id < num_topk_ranks)
+                st_na_global(reinterpret_cast<SourceMeta*>(dst_send_buffers[lane_id]), src_meta);
+            // #pragma unroll
+            for (int i = 0; i < num_topk_ranks; ++i)
+                dst_send_buffers[i] = reinterpret_cast<SourceMeta*>(dst_send_buffers[i]) + 1;
+
+            // Copy `x_scales` into symmetric send buffer
+            // #pragma unroll
+            for (int i = lane_id; i < num_scales; i += 32) {
+                auto offset = token_idx * scale_token_stride + i * scale_hidden_stride;
+                auto value = ld_nc_global(x_scales + offset);
+                // #pragma unroll
+                for (int j = 0; j < num_topk_ranks; ++j)
+                    st_na_global(reinterpret_cast<float*>(dst_send_buffers[j]) + i, value);
+            }
+            // #pragma unroll
+            for (int i = 0; i < num_topk_ranks; ++i)
+                dst_send_buffers[i] = reinterpret_cast<float*>(dst_send_buffers[i]) + num_scales;
+
+            // Copy `topk_idx` and `topk_weights` into symmetric send buffer
+            // #pragma unroll
+            for (int i = lane_id; i < num_topk * num_topk_ranks; i += 32) {
+                auto rank_idx = i / num_topk, copy_idx = i % num_topk;
+                auto idx_value = static_cast<int>(ld_nc_global(topk_idx + token_idx * num_topk + copy_idx));
+                auto weight_value = ld_nc_global(topk_weights + token_idx * num_topk + copy_idx);
+                st_na_global(reinterpret_cast<int*>(dst_send_buffers[rank_idx]) + copy_idx, idx_value);
+                st_na_global(reinterpret_cast<float*>(dst_send_buffers[rank_idx]) + num_topk + copy_idx, weight_value);
+            }
+        }
+
+        // Epilogue
+        // Acquire sequential lock
+        while (lane_id == 0 and rdma_send_next_token_idx != token_idx);
+        __syncwarp();
+
+        // Update last token tail
+        if (last_rdma_tail_idx >= 0)
+            st_release_cta(const_cast<const int*>(rdma_send_channel_tail + lane_id), last_rdma_tail_idx + 1);
+        __syncwarp(); 
+
+        // Release sequential lock
+        lane_id == 0 ? (rdma_send_next_token_idx += 1) : 0;
+#else
         // Iterate over tokens and copy into buffer
         int64_t token_idx;
         int cached_rdma_channel_head = 0, global_rdma_tail_idx = 0;
@@ -755,6 +911,7 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + LEGACY_NUM
             }
             __syncwarp();
         }
+#endif
     } else if (warp_role == WarpRole::kRDMASenderCoordinator) {
         // NOTES: in case of splitting, the issued put at the end of the buffer
         EP_DEVICE_ASSERT(num_max_rdma_chunked_recv_tokens % num_max_rdma_chunked_send_tokens == 0);
@@ -764,9 +921,15 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + LEGACY_NUM
         (lane_id < kNumRDMARanks) ? (rdma_send_channel_lock[lane_id] = 0) : 0;
         (lane_id < kNumRDMARanks) ? (rdma_send_channel_tail[lane_id] = 0) : 0;
         (lane_id < kNumRDMARanks) ? (rdma_send_channel_window[lane_id] = 0) : 0;
+        (lane_id < kNumRDMARanks) ? (rdma_send_channel_next_tail[lane_id] = 0) : 0;
 
         // Synchronize shared memory
+#if USE_MUSA
+        unsigned phase_id = bar_rdma_sender_smem.arrive();
+        bar_rdma_sender_smem.wait(phase_id);
+#else
         sync_rdma_sender_smem();
+#endif
 
         // Get number of tokens to send for each RDMA rank
         int num_tokens_to_send = 0;
@@ -780,6 +943,7 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + LEGACY_NUM
         int last_issued_tail = 0;
         auto start_time = clock64();
         while (__any_sync(0xffffffff, num_tokens_to_send > 0)) {
+#ifdef ENABLE_TIMEOUT_CHECK
             // Timeout check
             if (clock64() - start_time > LEGACY_NUM_TIMEOUT_CYCLES and lane_id < kNumRDMARanks) {
                 printf("DeepEP RDMA sender coordinator timeout, channel: %d, IB: %d, nvl %d, dst IB: %d, tail: %d, remaining: %d\n",
@@ -791,6 +955,7 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + LEGACY_NUM
                        num_tokens_to_send);
                 trap();
             }
+#endif
 
             // TODO: try thread-level `put_nbi`?
             for (int i = 0, synced_num_tokens_to_send; i < kNumRDMARanks; ++i) {
@@ -878,6 +1043,7 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + LEGACY_NUM
                     break;
                 }
 
+#ifdef ENABLE_TIMEOUT_CHECK
                 // Timeout check
                 if (clock64() - start_time > LEGACY_NUM_TIMEOUT_CYCLES) {
                     printf(
@@ -894,6 +1060,7 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + LEGACY_NUM
                         meta_3);
                     trap();
                 }
+#endif
             }
         }
         __syncwarp();
@@ -902,7 +1069,12 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + LEGACY_NUM
         send_nvl_head += src_rdma_channel_prefix * LEGACY_NUM_MAX_NVL_PEERS + dst_nvl_rank;
 
         // Wait shared memory to be cleaned
+#if USE_MUSA
+        unsigned phase_id = bar_forwarder_smem.arrive();
+        bar_forwarder_smem.wait(phase_id);
+#else
         sync_forwarder_smem();
+#endif
 
         // Forward tokens from RDMA buffer
         // NOTES: always start from the local rank
@@ -918,6 +1090,7 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + LEGACY_NUM
                     break;
                 cached_nvl_channel_head = __shfl_sync(0xffffffffu, ld_volatile_global(nvl_channel_head.buffer()), 0);
 
+#ifdef ENABLE_TIMEOUT_CHECK
                 // Timeout check
                 if (elect_one_sync() and clock64() - start_time > LEGACY_NUM_TIMEOUT_CYCLES) {
                     printf(
@@ -930,6 +1103,7 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + LEGACY_NUM
                         cached_nvl_channel_tail);
                     trap();
                 }
+#endif
             }
 
             // Find next source RDMA rank (round-robin)
@@ -938,11 +1112,12 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + LEGACY_NUM
                 src_rdma_rank = (src_rdma_rank + 1) % kNumRDMARanks;
                 if (__shfl_sync(0xffffffff, num_tokens_to_recv_from_rdma, src_rdma_rank) > 0) {
                     if (lane_id == src_rdma_rank and cached_rdma_channel_head == cached_rdma_channel_tail)
-                        cached_rdma_channel_tail = static_cast<int>(ld_acquire_sys_global(rdma_channel_tail.buffer(src_rdma_rank)));
+                        cached_rdma_channel_tail = forward_cached_rdma_tail[src_rdma_rank];
                     if (__shfl_sync(0xffffffff, cached_rdma_channel_tail > cached_rdma_channel_head, src_rdma_rank))
                         break;
                 }
 
+#ifdef ENABLE_TIMEOUT_CHECK
                 // Timeout check
                 if (clock64() - start_time > LEGACY_NUM_TIMEOUT_CYCLES and lane_id < kNumRDMARanks) {
                     printf(
@@ -958,10 +1133,68 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + LEGACY_NUM
                         num_tokens_to_recv_from_rdma);
                     trap();
                 }
+#endif
             }
             auto src_rdma_head = __shfl_sync(0xffffffff, cached_rdma_channel_head, src_rdma_rank);
             auto src_rdma_tail = __shfl_sync(0xffffffff, cached_rdma_channel_tail, src_rdma_rank);
 
+#if USE_MUSA
+            // Iterate over every token from the RDMA buffer
+            for (int i = src_rdma_head, num_tokens_sent = 0; i < src_rdma_tail; ++i) {
+                auto rdma_slot_idx = i % num_max_rdma_chunked_recv_tokens;
+                void* shifted = rdma_channel_data.recv_buffer(src_rdma_rank) + rdma_slot_idx * num_bytes_per_token;
+                auto src_meta = ld_nc_global(reinterpret_cast<SourceMeta*>(static_cast<int8_t*>(shifted) + hidden_bytes));
+                lane_id == src_rdma_rank ? (num_tokens_to_recv_from_rdma -= 1) : 0;
+                bool is_in_dst_nvl_rank = src_meta.is_token_in_nvl_rank(dst_nvl_rank);
+                if (lane_id == src_rdma_rank) {
+                    auto cached_head = is_in_dst_nvl_rank ? rdma_nvl_token_idx : -1;
+                    rdma_nvl_token_idx += is_in_dst_nvl_rank;
+                    if (not kCachedMode)
+                        send_nvl_head[i * LEGACY_NUM_MAX_NVL_PEERS] = cached_head;
+                }
+                if (not is_in_dst_nvl_rank)
+                    continue;
+
+                // Get an empty slot
+                int dst_slot_idx = (cached_nvl_channel_tail++) % num_max_nvl_chunked_recv_tokens;
+
+                // Copy data
+                UNROLLED_WARP_COPY(5, lane_id, hidden_int4,
+                                   nvl_channel_x.buffer() + dst_slot_idx * hidden_int4,
+                                   reinterpret_cast<int4*>(shifted),
+                                   ld_nc_global, st_na_global);
+                shifted = static_cast<int4*>(shifted) + hidden_int4;
+
+                // Copy source meta
+                if (lane_id == 0)
+                    st_na_global(nvl_channel_src_meta.buffer() + dst_slot_idx, src_meta);
+                shifted = static_cast<SourceMeta*>(shifted) + 1;
+
+                // Copy `x_scales`
+                UNROLLED_WARP_COPY(1, lane_id, num_scales,
+                                   nvl_channel_x_scales.buffer() + dst_slot_idx * num_scales,
+                                   reinterpret_cast<float*>(shifted),
+                                   ld_nc_global, st_na_global);
+                shifted = static_cast<float*>(shifted) + num_scales;
+
+                // Copy `topk_idx` and `topk_weights`
+                // NOTES: do not use `shifted` after this `if`, because only several lanes are shifted
+                if (lane_id < num_topk) {
+                    // Read
+                    auto idx_value = ld_nc_global(static_cast<int*>(shifted) + lane_id);
+                    shifted = static_cast<int*>(shifted) + num_topk;
+                    auto weight_value = ld_nc_global(static_cast<float*>(shifted) + lane_id);
+
+                    // Transform and write
+                    st_na_global(nvl_channel_topk_idx.buffer() + dst_slot_idx * num_topk + lane_id, idx_value);
+                    st_na_global(nvl_channel_topk_weights.buffer() + dst_slot_idx * num_topk + lane_id, weight_value);
+                }
+
+                // In case of insufficient NVL buffers, early stopping
+                if ((++num_tokens_sent) == num_max_nvl_chunked_send_tokens)
+                    src_rdma_tail = i + 1;
+            }
+#else
             // Iterate over every token from the RDMA buffer
             for (int i = src_rdma_head, num_tokens_sent = 0; i < src_rdma_tail; ++i) {
                 auto rdma_slot_idx = i % num_max_rdma_chunked_recv_tokens;
@@ -1001,6 +1234,7 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + LEGACY_NUM
                 tma_store_wait<0>();
                 __syncwarp();
             }
+#endif
 
             // Sync head index
             if (lane_id == src_rdma_rank)
@@ -1026,12 +1260,19 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + LEGACY_NUM
 
         // Clean shared memory
         EP_STATIC_ASSERT(LEGACY_NUM_MAX_NVL_PEERS <= 32, "Invalid number of NVL peers");
-        #pragma unroll
+        // #pragma unroll
         for (int i = lane_id; i < kNumRDMARanks * LEGACY_NUM_MAX_NVL_PEERS; i += 32)
             forward_channel_head[i % LEGACY_NUM_MAX_NVL_PEERS][i / LEGACY_NUM_MAX_NVL_PEERS] = 0;
         if (lane_id < LEGACY_NUM_MAX_NVL_PEERS)
             forward_channel_retired[lane_id] = false;
+        if (lane_id < kNumRDMARanks)
+            forward_cached_rdma_tail[lane_id] = 0;
+#if USE_MUSA
+        unsigned phase_id = bar_forwarder_smem.arrive();
+        bar_forwarder_smem.wait(phase_id);
+#else
         sync_forwarder_smem();
+#endif
 
         int last_head = 0, target_rdma = lane_id < kNumRDMARanks ? lane_id : 0;
         while (true) {
@@ -1043,6 +1284,9 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + LEGACY_NUM
                     min_head = min(min_head, forward_channel_head[i][target_rdma]);
             if (__all_sync(0xffffffff, min_head == std::numeric_limits<int>::max()))
                 break;
+
+            if (lane_id < kNumRDMARanks)
+                forward_cached_rdma_tail[lane_id] = static_cast<int>(ld_acquire_sys_global(rdma_channel_tail.buffer(lane_id)));
 
             // Update remote head
             if (min_head != std::numeric_limits<int>::max() and min_head >= last_head + num_max_rdma_chunked_send_tokens and
@@ -1058,7 +1302,29 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + LEGACY_NUM
             // Nanosleep and let other warps work
             __nanosleep(LEGACY_NUM_WAIT_NANOSECONDS);
         }
-    } else {
+    } else if (warp_role == WarpRole::kNVLReceiversCoordinator) {
+        if (lane_id < LEGACY_NUM_MAX_NVL_PEERS) {
+            nvl_cached_tail[lane_id] = 0;
+            nvl_receiver_retired[lane_id] = false;
+        }
+#if USE_MUSA
+        unsigned phase_id = bar_receiver_smem.arrive();
+        bar_receiver_smem.wait(phase_id);
+#else
+        sync_receiver_smem();
+#endif
+        while (not __all_sync(0xffffffff, lane_id < LEGACY_NUM_MAX_NVL_PEERS ? nvl_receiver_retired[lane_id] : true)) {
+            if (lane_id < LEGACY_NUM_MAX_NVL_PEERS and not nvl_receiver_retired[lane_id])
+                nvl_cached_tail[lane_id] = ld_acquire_sys_global(nvl_channel_tail.buffer(lane_id));
+            __nanosleep(LEGACY_NUM_WAIT_NANOSECONDS);
+        }
+    } else if (warp_role == WarpRole::kNVLReceivers) {
+#if USE_MUSA
+        unsigned phase_id = bar_receiver_smem.arrive();
+        bar_receiver_smem.wait(phase_id);
+#else
+        sync_receiver_smem();
+#endif
         // NVL consumers
         // Retrieve rank offset from barrier results (each lane's register stores an RDMA rank)
         int src_nvl_rank = target_rank, total_offset = 0;
@@ -1081,6 +1347,7 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + LEGACY_NUM
                 break;
             }
 
+#ifdef ENABLE_TIMEOUT_CHECK
             // Timeout check
             if (clock64() - start_time > LEGACY_NUM_TIMEOUT_CYCLES) {
                 printf(
@@ -1094,6 +1361,7 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + LEGACY_NUM
                     end_offset);
                 trap();
             }
+#endif
         }
         num_tokens_to_recv = warp_reduce_sum(end_offset - start_offset);
 
@@ -1110,8 +1378,9 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + LEGACY_NUM
                 // Ready to copy
                 if (cached_channel_head_idx != cached_channel_tail_idx)
                     break;
-                cached_channel_tail_idx = __shfl_sync(0xffffffff, ld_acquire_sys_global(nvl_channel_tail.buffer()), 0);
+                cached_channel_tail_idx = nvl_cached_tail[src_nvl_rank];
 
+#ifdef ENABLE_TIMEOUT_CHECK
                 // Timeout check
                 if (elect_one_sync() and clock64() - start_time > LEGACY_NUM_TIMEOUT_CYCLES) {
                     printf("DeepEP dispatch NVL receiver timeout, channel: %d, RDMA: %d, nvl: %d, src NVL: %d, head: %d, tail: %d\n",
@@ -1123,8 +1392,51 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + LEGACY_NUM
                            cached_channel_tail_idx);
                     trap();
                 }
+#endif
             }
 
+#if USE_MUSA
+            // Copy data
+            int num_recv_tokens = cached_channel_tail_idx - cached_channel_head_idx;
+            for (int chunk_idx = 0; chunk_idx < num_recv_tokens; ++chunk_idx, --num_tokens_to_recv) {
+                int token_idx_in_buffer = (cached_channel_head_idx++) % num_max_nvl_chunked_recv_tokens;
+                auto meta = ld_nc_global(nvl_channel_src_meta.buffer() + token_idx_in_buffer);
+                int64_t recv_token_idx = __shfl_sync(0xffffffff, total_offset, meta.src_rdma_rank);
+                (lane_id == meta.src_rdma_rank) ? (total_offset += 1) : 0;
+
+                // Copy data
+                UNROLLED_WARP_COPY(5, lane_id, hidden_int4,
+                                   recv_x + recv_token_idx * hidden_int4,
+                                   nvl_channel_x.buffer() + token_idx_in_buffer * hidden_int4,
+                                   ld_nc_global, st_na_global);
+
+                // Copy source meta
+                if (lane_id == 0 and not kCachedMode)
+                    st_na_global(recv_src_meta + recv_token_idx, meta);
+
+                // Copy scales
+                UNROLLED_WARP_COPY(1, lane_id, num_scales,
+                                   recv_x_scales + recv_token_idx * num_scales,
+                                   nvl_channel_x_scales.buffer() + token_idx_in_buffer * num_scales,
+                                   ld_nc_global, st_na_global);
+
+                // Copy `topk_idx` and `topk_weights`
+                if (lane_id < num_topk) {
+                    // Read
+                    auto buffer_idx = token_idx_in_buffer * num_topk + lane_id;
+                    auto idx_value = static_cast<topk_idx_t>(ld_nc_global(nvl_channel_topk_idx.buffer() + buffer_idx));
+                    auto weight_value = ld_nc_global(nvl_channel_topk_weights.buffer() + buffer_idx);
+                    auto recv_idx = recv_token_idx * num_topk + lane_id;
+
+                    // Transform and write
+                    idx_value = (idx_value >= local_expert_begin and idx_value < local_expert_end) ? idx_value - local_expert_begin : -1;
+                    weight_value = idx_value >= 0 ? weight_value : 0.0f;
+                    st_na_global(recv_topk_idx + recv_idx, idx_value);
+                    st_na_global(recv_topk_weights + recv_idx, weight_value);
+                }
+                __syncwarp();
+            }
+#else
             // Copy data
             int num_recv_tokens = cached_channel_tail_idx - cached_channel_head_idx;
             for (int chunk_idx = 0; chunk_idx < num_recv_tokens; ++chunk_idx, --num_tokens_to_recv) {
@@ -1188,28 +1500,31 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + LEGACY_NUM
                 tma_store_wait<0>();
                 __syncwarp();
             }
+#endif
 
             // Move queue
             if (elect_one_sync())
                 st_relaxed_sys_global(nvl_channel_head.buffer(), cached_channel_head_idx);
         }
+        if (lane_id == 0)
+            nvl_receiver_retired[src_nvl_rank] = true;
     }
 
-    // Clean unused `recv_topk_idx` as -1
-    if (num_worst_tokens > 0) {
-        if (is_forwarder)
-            return;
-        // get the actual number of num_recv_tokens on the current rank
-        int num_recv_tokens = recv_gbl_rank_prefix_sum[num_ranks - 1];
-        // some ForwarderCoordinator threads exit early, so we only use non-forwarder in clean-up
-        // channel_id * num_threads is the offset of the current non-forwarder sms
-        const auto clean_start = num_recv_tokens * num_topk + channel_id * num_threads;
-        const auto clean_end = num_worst_tokens * num_topk;
-        const auto clean_stride = num_channels * num_threads;
-        #pragma unroll
-        for (int i = clean_start + thread_id; i < clean_end; i += clean_stride)
-            recv_topk_idx[i] = -1;
-    }
+    // // Clean unused `recv_topk_idx` as -1
+    // if (num_worst_tokens > 0) {
+    //     if (is_forwarder)
+    //         return;
+    //     // get the actual number of num_recv_tokens on the current rank
+    //     int num_recv_tokens = recv_gbl_rank_prefix_sum[num_ranks - 1];
+    //     // some ForwarderCoordinator threads exit early, so we only use non-forwarder in clean-up
+    //     // channel_id * num_threads is the offset of the current non-forwarder sms
+    //     const auto clean_start = num_recv_tokens * num_topk + channel_id * num_threads;
+    //     const auto clean_end = num_worst_tokens * num_topk;
+    //     const auto clean_stride = num_channels * num_threads;
+    //     // #pragma unroll
+    //     for (int i = clean_start + thread_id; i < clean_end; i += clean_stride)
+    //         recv_topk_idx[i] = -1;
+    // }
 }
 
 void dispatch(void* recv_x,
@@ -1307,7 +1622,7 @@ void dispatch(void* recv_x,
     EP_HOST_ASSERT((topk_idx == nullptr) == (topk_weights == nullptr));
     EP_HOST_ASSERT((recv_topk_idx == nullptr) == (recv_topk_weights == nullptr));
 
-    SETUP_LAUNCH_CONFIG(num_channels * 2, (kNumDispatchRDMASenderWarps + 1 + LEGACY_NUM_MAX_NVL_PEERS) * 32, stream);
+    SETUP_LAUNCH_CONFIG(num_channels * 2, (kNumDispatchRDMASenderWarps + 2 + LEGACY_NUM_MAX_NVL_PEERS) * 32, stream);
     SWITCH_RDMA_RANKS(DISPATCH_LAUNCH_CASE);
 #undef DISPATCH_LAUNCH_CASE
 }
@@ -1354,28 +1669,31 @@ __global__ void cached_notify(const int rdma_clean_offset,
         // Barrier for RDMA
         if (thread_id == 32)
             nvshmem_sync_with_same_gpu_idx<kLowLatencyMode>(rdma_team);
-
-        // Barrier for NVL
-        barrier_block<LEGACY_NUM_MAX_NVL_PEERS, true>(barrier_signal_ptrs, nvl_rank);
+        __syncthreads();
 
         // Clean RDMA buffer
         auto rdma_buffer_ptr_int = static_cast<int*>(rdma_buffer_ptr);
-        #pragma unroll
+        // #pragma unroll
         for (int i = thread_id; i < rdma_num_int_clean; i += num_threads)
             rdma_buffer_ptr_int[rdma_clean_offset + i] = 0;
-
-        // Clean NVL buffer
-        auto nvl_buffer_ptr_int = static_cast<int*>(buffer_ptrs[nvl_rank]);
-        #pragma unroll
-        for (int i = thread_id; i < nvl_num_int_clean; i += num_threads)
-            nvl_buffer_ptr_int[nvl_clean_offset + i] = 0;
         __syncthreads();
 
         // Barrier again
         if (thread_id == 32)
             nvshmem_sync_with_same_gpu_idx<kLowLatencyMode>(rdma_team);
-        barrier_block<LEGACY_NUM_MAX_NVL_PEERS>(barrier_signal_ptrs, nvl_rank);
     } else if (sm_id == 1) {
+        // Barrier for NVL
+        barrier_block<LEGACY_NUM_MAX_NVL_PEERS, true>(barrier_signal_ptrs, nvl_rank);
+
+        // Clean NVL buffer
+        auto nvl_buffer_ptr_int = static_cast<int*>(buffer_ptrs[nvl_rank]);
+        // #pragma unroll
+        for (int i = thread_id; i < nvl_num_int_clean; i += num_threads)
+            nvl_buffer_ptr_int[nvl_clean_offset + i] = 0;
+
+        // Barrier again
+        barrier_block<LEGACY_NUM_MAX_NVL_PEERS>(barrier_signal_ptrs, nvl_rank);
+    } else if (sm_id == 2) {
         if (is_cached_dispatch)
             return;
 
@@ -1423,7 +1741,7 @@ __global__ void cached_notify(const int rdma_clean_offset,
             }
             __syncwarp();
 
-            for (int dst_rdma_rank = sm_id - 2; dst_rdma_rank < num_rdma_ranks; dst_rdma_rank += num_channels * 2 - 2) {
+            for (int dst_rdma_rank = sm_id - 3; dst_rdma_rank < num_rdma_ranks; dst_rdma_rank += num_channels * 2 - 3) {
                 // Iterate in reverse order
                 int token_start_idx = warp_id == 0 ? 0 : rdma_channel_prefix_matrix[dst_rdma_rank * num_channels + warp_id - 1];
                 int token_end_idx = rdma_channel_prefix_matrix[dst_rdma_rank * num_channels + warp_id];
@@ -1432,6 +1750,7 @@ __global__ void cached_notify(const int rdma_clean_offset,
 
                 // NOTES: `1 << 25` is a heuristic large number
                 int last_head = 1 << 25;
+#if !USE_MUSA
                 for (int batch_end_idx = token_end_idx; batch_end_idx > token_start_idx; batch_end_idx -= num_tokens_per_batch) {
                     auto batch_start_idx = max(token_start_idx, batch_end_idx - num_tokens_per_batch);
 
@@ -1467,6 +1786,18 @@ __global__ void cached_notify(const int rdma_clean_offset,
                     tma_store_wait<0>();
                     __syncwarp();
                 }
+#else
+                if (lane_id < LEGACY_NUM_MAX_NVL_PEERS ) {
+                    for (int token_idx = token_end_idx - 1; token_idx >= token_start_idx; -- token_idx)  {
+                        auto current_head = __ldg(combined_nvl_head + token_idx * LEGACY_NUM_MAX_NVL_PEERS + lane_id);
+                        if (current_head < 0) {
+                            combined_nvl_head[token_idx * LEGACY_NUM_MAX_NVL_PEERS + lane_id] = -last_head - 1;
+                        } else {
+                            last_head = current_head;
+                        }
+                    }
+                }
+#endif
             }
         }
     }
@@ -1541,6 +1872,23 @@ void cached_notify(int hidden_int4,
                   num_ranks,
                   is_cached_dispatch,
                   nvshmem::cpu_rdma_team);
+}
+
+__device__ __forceinline__ float bf16_element_as_float(const int4& value, int elem_idx) {
+    unsigned int word;
+    if (elem_idx < 2) {
+        word = static_cast<unsigned int>(value.x);
+    } else if (elem_idx < 4) {
+        word = static_cast<unsigned int>(value.y);
+    } else if (elem_idx < 6) {
+        word = static_cast<unsigned int>(value.z);
+    } else {
+        word = static_cast<unsigned int>(value.w);
+    }
+
+    const auto shift = (elem_idx & 1) * 16;
+    const auto raw = static_cast<unsigned int>((word >> shift) & 0xffffu);
+    return __uint_as_float(raw << 16);
 }
 
 template <int kNumRanks,
@@ -1621,7 +1969,7 @@ __device__ int combine_token(bool is_token_in_rank,
 
             mbarrier_wait(tma_mbarrier(stage_idx), tma_phase[stage_idx]);
             float values[kDtypePerInt4] = {0};
-            #pragma unroll
+            // #pragma unroll
             for (int j = 0; j < num_topk_ranks; ++j) {
                 auto recv_value_dtypes = reinterpret_cast<const dtype_t*>(tma_load_buffer(stage_idx, j) + lane_id);
                 #pragma unroll
@@ -1648,7 +1996,7 @@ __device__ int combine_token(bool is_token_in_rank,
         // Flush all writes
         tma_store_wait<0>();
     } else {
-        #pragma unroll
+        // #pragma unroll
         for (int i = lane_id; i < hidden_int4; i += 32) {
             // Read bias
             // TODO: make it as a finer-grained template
@@ -1658,31 +2006,23 @@ __device__ int combine_token(bool is_token_in_rank,
                 bias_1_value_int4 = bias_1_int4 != nullptr ? ld_nc_global(bias_1_int4 + i) : make_int4(0, 0, 0, 0);
             }
 
-            // Read buffers
-            // TODO: maybe too many registers here
-            int4 recv_value_int4[kMaxNumRanks];
-            #pragma unroll
-            for (int j = 0; j < num_topk_ranks; ++j)
-                recv_value_int4[j] = ld_nc_global(get_addr_fn(topk_ranks[j], slot_indices[j], i));
-
             // Clean
             // Reduce bias
             float values[kDtypePerInt4] = {0};
+            EP_STATIC_ASSERT(sizeof(dtype_t) == sizeof(mt_bfloat16), "Only bf16 combine is supported");
             if constexpr (kMaybeWithBias) {
-                auto bias_0_values = reinterpret_cast<const dtype_t*>(&bias_0_value_int4);
-                auto bias_1_values = reinterpret_cast<const dtype_t*>(&bias_1_value_int4);
                 #pragma unroll
                 for (int j = 0; j < kDtypePerInt4; ++j)
-                    values[j] = static_cast<float>(bias_0_values[j]) + static_cast<float>(bias_1_values[j]);
+                    values[j] = bf16_element_as_float(bias_0_value_int4, j) + bf16_element_as_float(bias_1_value_int4, j);
             }
 
             // Reduce all-to-all results
-            #pragma unroll
+            // #pragma unroll
             for (int j = 0; j < num_topk_ranks; ++j) {
-                auto recv_value_dtypes = reinterpret_cast<const dtype_t*>(&recv_value_int4[j]);
+                auto recv_value_int4 = ld_nc_global(get_addr_fn(topk_ranks[j], slot_indices[j], i));
                 #pragma unroll
                 for (int k = 0; k < kDtypePerInt4; ++k)
-                    values[k] += static_cast<float>(recv_value_dtypes[k]);
+                    values[k] += bf16_element_as_float(recv_value_int4, k);
             }
 
             // Cast back to `dtype_t` and write
@@ -1698,7 +2038,7 @@ __device__ int combine_token(bool is_token_in_rank,
     // Reduce `topk_weights`
     if (lane_id < num_topk) {
         float value = 0;
-        #pragma unroll
+        // #pragma unroll
         for (int i = 0; i < num_topk_ranks; ++i)
             value += recv_tw_fn(topk_ranks[i], slot_indices[i], lane_id);
         st_na_global(combined_topk_weights + lane_id, value);
@@ -1716,9 +2056,9 @@ template <bool kLowLatencyMode,
           int kNumTMABytesPerForwarderWarp,
           int kNumTopkRDMARanks = get_num_topk_rdma_ranks(kNumRDMARanks),
           int kNumWarpsPerForwarder = (kNumCombineForwarderWarps / kNumRDMARanks > 0) ? kNumCombineForwarderWarps / kNumRDMARanks : 1,
-          int kNumForwarders = kNumRDMARanks* kNumWarpsPerForwarder,
-          int kNumRDMAReceivers = kNumForwarders - LEGACY_NUM_MAX_NVL_PEERS>
-__global__ void __launch_bounds__((kNumForwarders + 1) * 32, 1) combine(int4* combined_x,
+          int kNumForwarders = kNumRDMARanks * kNumWarpsPerForwarder,
+          int kNumRDMAReceivers = kNumForwarders + LEGACY_NUM_MAX_NVL_PEERS>
+__global__ void __launch_bounds__((kNumRDMAReceivers + 1) * 32, 1) combine(int4* combined_x,
                                                                         float* combined_topk_weights,
                                                                         const bool* is_combined_token_in_rank,
                                                                         const int4* x,
@@ -1761,20 +2101,21 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * 32, 1) combine(int4* co
     const auto rdma_rank = rank / LEGACY_NUM_MAX_NVL_PEERS, nvl_rank = rank % LEGACY_NUM_MAX_NVL_PEERS;
     auto role_meta = [=]() -> std::pair<WarpRole, int> {
         auto warp_id = thread_id / 32;
-        if (not is_forwarder_sm) {
+        if (is_forwarder_sm) {
             if (warp_id < LEGACY_NUM_MAX_NVL_PEERS) {
                 auto shuffled_warp_id = warp_id;
                 shuffled_warp_id = (shuffled_warp_id + channel_id) % LEGACY_NUM_MAX_NVL_PEERS;
                 return {WarpRole::kNVLSender, shuffled_warp_id};
-            } else if (warp_id < kNumForwarders) {
-                return {WarpRole::kRDMAReceiver, warp_id - LEGACY_NUM_MAX_NVL_PEERS};
+            } else if (warp_id < LEGACY_NUM_MAX_NVL_PEERS + kNumForwarders) {
+                auto shuffled_warp_id = warp_id - LEGACY_NUM_MAX_NVL_PEERS;
+                shuffled_warp_id = (shuffled_warp_id + channel_id) % kNumForwarders;
+                return {WarpRole::kNVLAndRDMAForwarder, shuffled_warp_id};
             } else {
                 return {WarpRole::kCoordinator, 0};
             }
         } else {
-            if (warp_id < kNumForwarders) {
-                auto shuffled_warp_id = (warp_id + channel_id) % kNumForwarders;
-                return {WarpRole::kNVLAndRDMAForwarder, shuffled_warp_id};
+            if (warp_id < LEGACY_NUM_MAX_NVL_PEERS + kNumForwarders) {
+                return {WarpRole::kRDMAReceiver, warp_id};
             } else {
                 return {WarpRole::kCoordinator, 0};
             }
@@ -1785,6 +2126,19 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * 32, 1) combine(int4* co
 
     EP_DEVICE_ASSERT(num_warps == kNumForwarders + 1);
     auto num_max_nvl_chunked_recv_tokens_per_rdma = num_max_nvl_chunked_recv_tokens / kNumRDMARanks;
+#if USE_MUSA
+    __musa::async_barrier bar_forwarder_smem = __musa::async_barrier(1);
+    bar_forwarder_smem.init_arrival(kNumForwarders + 1);
+    __musa::async_barrier bar_rdma_receiver_smem = __musa::async_barrier(2);
+    bar_rdma_receiver_smem.init_arrival(kNumRDMAReceivers + 1);
+    const int barCount = kNumForwarders / kNumWarpsPerForwarder;
+    __musa::async_barrier bars_large_warp[barCount];
+    for (int i = 0; i < barCount; ++i) {
+      bars_large_warp[i] = __musa::async_barrier(i+3);
+      bars_large_warp[i].init_arrival(kNumWarpsPerForwarder);
+    }
+    __syncthreads_lm();
+#endif
 
     if (warp_role == WarpRole::kNVLSender) {
         // NVL producers
@@ -1793,6 +2147,11 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * 32, 1) combine(int4* co
         // NVL layouts
         // NOTES: to avoid deadlocks, we use separate NVL buffers for different RDMA sources
         auto dst_buffer_ptr = buffer_ptrs[dst_nvl_rank], local_buffer_ptr = buffer_ptrs[nvl_rank];
+#if USE_MUSA
+        auto nvl_channel_x = AsymBuffer<int4>(dst_buffer_ptr, num_max_nvl_chunked_recv_tokens * hidden_int4, LEGACY_NUM_MAX_NVL_PEERS, channel_id, num_channels, nvl_rank).advance_also(local_buffer_ptr);
+        auto nvl_channel_src_meta = AsymBuffer<SourceMeta>(dst_buffer_ptr, num_max_nvl_chunked_recv_tokens, LEGACY_NUM_MAX_NVL_PEERS, channel_id, num_channels, nvl_rank).advance_also(local_buffer_ptr);
+        auto nvl_channel_topk_weights = AsymBuffer<float>(dst_buffer_ptr, num_max_nvl_chunked_recv_tokens * num_topk, LEGACY_NUM_MAX_NVL_PEERS, channel_id, num_channels, nvl_rank).advance_also(local_buffer_ptr);
+#else
         auto nvl_channel_x = AsymBuffer<uint8_t>(dst_buffer_ptr,
                                                  num_max_nvl_chunked_recv_tokens * num_bytes_per_token,
                                                  LEGACY_NUM_MAX_NVL_PEERS,
@@ -1800,6 +2159,7 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * 32, 1) combine(int4* co
                                                  num_channels,
                                                  nvl_rank)
                                  .advance_also(local_buffer_ptr);
+#endif
         auto nvl_channel_head = AsymBuffer<int>(local_buffer_ptr, kNumRDMARanks, LEGACY_NUM_MAX_NVL_PEERS, channel_id, num_channels, dst_nvl_rank)
                                     .advance_also(dst_buffer_ptr);
         auto nvl_channel_tail = AsymBuffer<int>(dst_buffer_ptr, kNumRDMARanks, LEGACY_NUM_MAX_NVL_PEERS, channel_id, num_channels, nvl_rank)
@@ -1851,6 +2211,7 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * 32, 1) combine(int4* co
                 if (lane_id < kNumRDMARanks and token_start_idx < token_end_idx)
                     cached_channel_head_idx = ld_volatile_global(nvl_channel_head.buffer() + lane_id);
 
+#ifdef ENABLE_TIMEOUT_CHECK
                 // Timeout check
                 if (clock64() - start_time > LEGACY_NUM_TIMEOUT_CYCLES and lane_id < kNumRDMARanks) {
                     printf(
@@ -1867,6 +2228,7 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * 32, 1) combine(int4* co
                         token_end_idx);
                     trap();
                 }
+#endif
             }
 
             // Sync token start index and count
@@ -1890,6 +2252,7 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * 32, 1) combine(int4* co
                     }
                     dst_slot_idx = __shfl_sync(0xffffffff, dst_slot_idx, current_rdma_idx);
 
+#if !USE_MUSA
                     // Load data
                     auto shifted_x_buffers = nvl_channel_x.buffer() + dst_slot_idx * num_bytes_per_token;
                     auto shifted_x = x + token_idx * hidden_int4;
@@ -1915,6 +2278,19 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * 32, 1) combine(int4* co
                     __syncwarp();
                     if (elect_one_sync())
                         tma_store_1d(tma_buffer, shifted_x_buffers, num_bytes_per_token, false);
+#else
+                    // Copy data
+                    auto shifted_x_buffers = nvl_channel_x.buffer() + dst_slot_idx * hidden_int4;
+                    auto shifted_x = x + token_idx * hidden_int4;
+                    UNROLLED_WARP_COPY(5, lane_id, hidden_int4, shifted_x_buffers, shifted_x, ld_nc_global, st_na_global);
+                    // Copy source meta
+                    if (lane_id == 0)
+                        st_na_global(nvl_channel_src_meta.buffer() + dst_slot_idx, ld_nc_global(src_meta + token_idx));
+
+                    // Copy `topk_weights`
+                    if (lane_id < num_topk)
+                        st_na_global(nvl_channel_topk_weights.buffer() + dst_slot_idx * num_topk + lane_id, ld_nc_global(topk_weights + token_idx * num_topk + lane_id));
+#endif
                 }
                 lane_id == current_rdma_idx ? (token_start_idx = static_cast<int>(token_idx)) : 0;
             }
@@ -1939,10 +2315,16 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * 32, 1) combine(int4* co
         #pragma unroll
         for (int i = 0; i < LEGACY_NUM_MAX_NVL_PEERS; ++i)
             nvl_buffers[i] = buffer_ptrs[i];
+#if USE_MUSA
+        auto nvl_channel_x = AsymBuffer<int4>(local_nvl_buffer, num_max_nvl_chunked_recv_tokens * hidden_int4, LEGACY_NUM_MAX_NVL_PEERS, channel_id, num_channels).advance_also<LEGACY_NUM_MAX_NVL_PEERS>(nvl_buffers);
+        auto nvl_channel_src_meta = AsymBuffer<SourceMeta>(local_nvl_buffer, num_max_nvl_chunked_recv_tokens, LEGACY_NUM_MAX_NVL_PEERS, channel_id, num_channels).advance_also<LEGACY_NUM_MAX_NVL_PEERS>(nvl_buffers);
+        auto nvl_channel_topk_weights = AsymBuffer<float>(local_nvl_buffer, num_max_nvl_chunked_recv_tokens * num_topk, LEGACY_NUM_MAX_NVL_PEERS, channel_id, num_channels).advance_also<LEGACY_NUM_MAX_NVL_PEERS>(nvl_buffers);
+#else
         auto nvl_channel_x =
             AsymBuffer<uint8_t>(
                 local_nvl_buffer, num_max_nvl_chunked_recv_tokens * num_bytes_per_token, LEGACY_NUM_MAX_NVL_PEERS, channel_id, num_channels)
                 .advance_also<LEGACY_NUM_MAX_NVL_PEERS>(nvl_buffers);
+#endif
         auto nvl_channel_head =
             AsymBuffer<int, LEGACY_NUM_MAX_NVL_PEERS>(nvl_buffers, kNumRDMARanks, LEGACY_NUM_MAX_NVL_PEERS, channel_id, num_channels, nvl_rank)
                 .advance_also(local_nvl_buffer);
@@ -1954,6 +2336,7 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * 32, 1) combine(int4* co
         __shared__ volatile bool forwarder_retired[kNumForwarders];
         __shared__ volatile int rdma_receiver_rdma_head[kNumRDMAReceivers][kNumRDMARanks];
         __shared__ volatile bool rdma_receiver_retired[kNumRDMAReceivers];
+        __shared__ volatile int rdma_receiver_cached_rdma_tail[kNumRDMARanks];
         auto sync_forwarder_smem = [=]() { asm volatile("barrier.sync 0, %0;" ::"r"((kNumForwarders + 1) * 32)); };
         auto sync_rdma_receiver_smem = [=]() { asm volatile("barrier.sync 1, %0;" ::"r"((kNumRDMAReceivers + 1) * 32)); };
 
@@ -1992,7 +2375,13 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * 32, 1) combine(int4* co
             __syncwarp();
 
             // Advance to the corresponding NVL buffer
+#if USE_MUSA
+            nvl_channel_x.advance(dst_rdma_rank * num_max_nvl_chunked_recv_tokens_per_rdma * hidden_int4);
+            nvl_channel_src_meta.advance(dst_rdma_rank * num_max_nvl_chunked_recv_tokens_per_rdma);
+            nvl_channel_topk_weights.advance(dst_rdma_rank * num_max_nvl_chunked_recv_tokens_per_rdma * num_topk);
+#else
             nvl_channel_x.advance(dst_rdma_rank * num_max_nvl_chunked_recv_tokens_per_rdma * num_bytes_per_token);
+#endif
             nvl_channel_head.advance(dst_rdma_rank);
             nvl_channel_tail.advance(dst_rdma_rank);
 
@@ -2000,7 +2389,12 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * 32, 1) combine(int4* co
             EP_STATIC_ASSERT(LEGACY_NUM_MAX_NVL_PEERS <= 32, "Invalid number of NVL peers");
             lane_id < LEGACY_NUM_MAX_NVL_PEERS ? (forwarder_nvl_head[warp_id][lane_id] = 0) : 0;
             lane_id == 0 ? (forwarder_retired[warp_id] = false) : false;
+#if USE_MUSA
+            unsigned phase_id = bar_forwarder_smem.arrive();
+            bar_forwarder_smem.wait(phase_id);
+#else
             sync_forwarder_smem();
+#endif
 
             // Get count and cached head
             int cached_nvl_channel_tail_idx = 0;
@@ -2023,6 +2417,7 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * 32, 1) combine(int4* co
                     if (num_max_rdma_chunked_recv_tokens - num_used_slots >= num_chunked_tokens)
                         break;
 
+#ifdef ENABLE_TIMEOUT_CHECK
                     // Timeout check
                     if (clock64() - start_time > LEGACY_NUM_TIMEOUT_CYCLES) {
                         printf(
@@ -2037,8 +2432,18 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * 32, 1) combine(int4* co
                             num_chunked_tokens);
                         trap();
                     }
+#endif
                 }
+#if USE_MUSA
+                if (kNumWarpsPerForwarder == 1) {
+                    __syncwarp();
+                } else {
+                    unsigned phase_id = bars_large_warp[dst_rdma_rank].arrive();
+                    bars_large_warp[dst_rdma_rank].wait(phase_id);
+                }
+#else
                 sync_large_warp();
+#endif
 
                 // Combine and write to the RDMA buffer
                 for (int token_idx = token_start_idx + sub_warp_id; token_idx < token_end_idx; token_idx += kNumWarpsPerForwarder) {
@@ -2056,6 +2461,7 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * 32, 1) combine(int4* co
                     while (cached_nvl_channel_tail_idx <= expected_head) {
                         cached_nvl_channel_tail_idx = ld_acquire_sys_global(nvl_channel_tail.buffer(lane_id));
 
+#ifdef ENABLE_TIMEOUT_CHECK
                         // Timeout check
                         if (clock64() - start_time > LEGACY_NUM_TIMEOUT_CYCLES and lane_id < LEGACY_NUM_MAX_NVL_PEERS) {
                             printf(
@@ -2074,11 +2480,19 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * 32, 1) combine(int4* co
                                 expected_head);
                             trap();
                         }
+#endif
                     }
+                    __threadfence_system_noflush();
 
                     // Combine current token
                     auto rdma_slot_idx = token_idx % num_max_rdma_chunked_recv_tokens;
                     void* shifted = send_buffer + rdma_slot_idx * num_bytes_per_token;
+#if USE_MUSA
+                    auto get_addr_fn = [&](int src_nvl_rank, int slot_idx, int hidden_int4_idx) -> int4* {
+                        return nvl_channel_x.buffer(src_nvl_rank) + slot_idx * hidden_int4 + hidden_int4_idx;
+                    };
+                    auto recv_tw_fn = [&](int src_nvl_rank, int slot_idx, int topk_idx) -> float { return ld_nc_global(nvl_channel_topk_weights.buffer(src_nvl_rank) + slot_idx * num_topk + topk_idx); };
+#else
                     auto get_addr_fn = [&](int src_nvl_rank, int slot_idx, int hidden_int4_idx) -> int4* {
                         return reinterpret_cast<int4*>(nvl_channel_x.buffer(src_nvl_rank) + slot_idx * num_bytes_per_token) +
                             hidden_int4_idx;
@@ -2088,7 +2502,8 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * 32, 1) combine(int4* co
                                                                      hidden_bytes + sizeof(SourceMeta)) +
                                             topk_idx);
                     };
-                    combine_token<LEGACY_NUM_MAX_NVL_PEERS, false, dtype_t, LEGACY_NUM_MAX_NVL_PEERS, true, kNumStages, kNumTMALoadBytes>(
+#endif
+                    combine_token<LEGACY_NUM_MAX_NVL_PEERS, false, dtype_t, LEGACY_NUM_MAX_NVL_PEERS, false, kNumStages, kNumTMALoadBytes>(
                         expected_head >= 0,
                         expected_head,
                         lane_id,
@@ -2109,7 +2524,16 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * 32, 1) combine(int4* co
                         expected_head < 0 ? (forwarder_nvl_head[warp_id][lane_id] = -expected_head - 1)
                                           : (forwarder_nvl_head[warp_id][lane_id] = expected_head + 1);
                 }
+#if USE_MUSA
+                if (kNumWarpsPerForwarder == 1) {
+                    __syncwarp();
+                } else {
+                    unsigned phase_id = bars_large_warp[dst_rdma_rank].arrive();
+                    bars_large_warp[dst_rdma_rank].wait(phase_id);
+                }
+#else
                 sync_large_warp();
+#endif
 
                 // Issue RDMA send
                 if (sub_warp_id == kNumWarpsPerForwarder - 1) {
@@ -2151,9 +2575,15 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * 32, 1) combine(int4* co
             // Receive from RDMA ranks and write to the output tensor
             // Clean shared memory and sync
             EP_DEVICE_ASSERT(kNumRDMARanks <= 32);
+            lane_id < kNumRDMARanks ? (rdma_receiver_cached_rdma_tail[lane_id] = 0) : 0;
             lane_id < kNumRDMARanks ? (rdma_receiver_rdma_head[warp_id][lane_id] = 0) : 0;
             lane_id == 0 ? (rdma_receiver_retired[warp_id] = false) : 0;
+#if USE_MUSA
+            unsigned phase_id = bar_rdma_receiver_smem.arrive();
+            bar_rdma_receiver_smem.wait(phase_id);
+#else
             sync_rdma_receiver_smem();
+#endif
 
             // The same tokens as the dispatch process
             int token_start_idx, token_end_idx;
@@ -2174,8 +2604,10 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * 32, 1) combine(int4* co
                 // Wait lanes to be ready
                 auto start_time = clock64();
                 while (cached_channel_tail_idx <= expected_head) {
-                    cached_channel_tail_idx = static_cast<int>(ld_acquire_sys_global(rdma_channel_tail.buffer(lane_id)));
+                    if (lane_id < kNumRDMARanks)
+                        cached_channel_tail_idx = rdma_receiver_cached_rdma_tail[lane_id];
 
+#ifdef ENABLE_TIMEOUT_CHECK
                     // Timeout check
                     if (clock64() - start_time > LEGACY_NUM_TIMEOUT_CYCLES) {
                         printf(
@@ -2190,6 +2622,7 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * 32, 1) combine(int4* co
                             expected_head);
                         trap();
                     }
+#endif
                 }
                 __syncwarp();
 
@@ -2228,7 +2661,17 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * 32, 1) combine(int4* co
         } else {
             // Coordinator
             // Sync shared memory status
+#if USE_MUSA
+            if (is_forwarder_sm) {
+                unsigned phase_id = bar_forwarder_smem.arrive();
+                bar_forwarder_smem.wait(phase_id);
+            } else {
+                unsigned phase_id = bar_rdma_receiver_smem.arrive();
+                bar_rdma_receiver_smem.wait(phase_id);
+            }
+#else
             is_forwarder_sm ? sync_forwarder_smem() : sync_rdma_receiver_smem();
+#endif
             const auto num_warps_per_rdma_rank = kNumForwarders / kNumRDMARanks;
 
             int last_rdma_head = 0;
@@ -2245,6 +2688,8 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * 32, 1) combine(int4* co
 
                 // Find minimum head for RDMA ranks
                 if (not is_forwarder_sm) {
+                    if (lane_id < kNumRDMARanks)
+                        rdma_receiver_cached_rdma_tail[dst_rdma_rank] = static_cast<int>(ld_acquire_sys_global(rdma_channel_tail.buffer(dst_rdma_rank)));
                     int min_head = std::numeric_limits<int>::max();
                     #pragma unroll
                     for (int i = 0; i < kNumRDMAReceivers; ++i)
@@ -2264,7 +2709,7 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * 32, 1) combine(int4* co
                     #pragma unroll
                     for (int i = 0; i < kNumRDMARanks; ++i) {
                         int min_head = std::numeric_limits<int>::max();
-                        #pragma unroll
+                        // #pragma unroll
                         for (int j = 0; j < num_warps_per_rdma_rank; ++j)
                             if (not forwarder_retired[i * num_warps_per_rdma_rank + j])
                                 min_head = min(min_head, forwarder_nvl_head[i * num_warps_per_rdma_rank + j][dst_nvl_rank]);
@@ -2309,7 +2754,7 @@ void combine(cudaDataType_t type,
              cudaStream_t stream,
              int num_channels,
              bool low_latency_mode) {
-    constexpr int kNumCombineForwarderWarps = 24;
+    constexpr int kNumCombineForwarderWarps = 16;
     constexpr int kNumTMABytesPerSenderWarp = 16384;
     constexpr int kNumTMABytesPerForwarderWarp = 9248;
     constexpr int smem_size =
@@ -2372,7 +2817,7 @@ void combine(cudaDataType_t type,
     EP_HOST_ASSERT(num_max_rdma_chunked_send_tokens >= num_warps_per_forwarder);
     EP_HOST_ASSERT(type == CUDA_R_16BF);
 
-    SETUP_LAUNCH_CONFIG(num_channels * 2, (num_forwarder_warps + 1) * 32, stream);
+    SETUP_LAUNCH_CONFIG(num_channels * 2, (LEGACY_NUM_MAX_NVL_PEERS + num_forwarder_warps + 1) * 32, stream);
     SWITCH_RDMA_RANKS(COMBINE_LAUNCH_CASE);
 #undef COMBINE_LAUNCH_CASE
 }

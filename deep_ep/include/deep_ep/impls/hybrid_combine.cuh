@@ -8,6 +8,61 @@
 
 namespace deep_ep::elastic {
 
+#if USE_MUSA && EP_HYBRID_MUSA_TME
+template <int kHiddenVec, int kNumSlots, typename VecT, typename GetSource, typename Flush>
+__device__ __forceinline__ void hybrid_tme_reduce_tiles(
+    VecT* destination, VecT* shared_buffer, ptx::mbarrier* barrier,
+    const int (&slots)[kNumSlots], GetSource get_source, Flush flush_previous, int lane_idx) {
+    constexpr int kTileVec = 4096 / sizeof(VecT);
+    constexpr int kUnroll = kTileVec / 32;
+    constexpr int kPairsPerVec = sizeof(VecT) / sizeof(nv_bfloat162);
+    auto* input_buffer = shared_buffer + kTileVec;
+    flush_previous();
+    __syncwarp();
+    for (int tile_start = 0; tile_start < kHiddenVec; tile_start += kTileVec) {
+        const int tile_vec = std::min(kTileVec, kHiddenVec - tile_start);
+        float2 sums[kUnroll][kPairsPerVec] = {};
+        for (int slot = 0; slot < kNumSlots; ++slot) {
+            if (slots[slot] < 0)
+                continue;
+            const auto* source = get_source(slots[slot]);
+            if (ptx::elect_one_sync())
+                ptx::hybrid_load_1d<true>(input_buffer, source + tile_start, barrier, tile_vec * sizeof(VecT));
+            __syncwarp();
+            #pragma unroll
+            for (int unroll_idx = 0; unroll_idx < kUnroll; ++unroll_idx) {
+                const int vector_idx = unroll_idx * 32 + lane_idx;
+                if (vector_idx < tile_vec) {
+                    const VecT value = input_buffer[vector_idx];
+                    const auto* pairs = reinterpret_cast<const nv_bfloat162*>(&value);
+                    #pragma unroll
+                    for (int pair_idx = 0; pair_idx < kPairsPerVec; ++pair_idx)
+                        ptx::accumulate(sums[unroll_idx][pair_idx], pairs[pair_idx]);
+                }
+            }
+            __syncwarp();
+        }
+        #pragma unroll
+        for (int unroll_idx = 0; unroll_idx < kUnroll; ++unroll_idx) {
+            const int vector_idx = unroll_idx * 32 + lane_idx;
+            if (vector_idx < tile_vec) {
+                VecT result;
+                auto* pairs = reinterpret_cast<nv_bfloat162*>(&result);
+                #pragma unroll
+                for (int pair_idx = 0; pair_idx < kPairsPerVec; ++pair_idx)
+                    pairs[pair_idx] = __float22bfloat162_rn(sums[unroll_idx][pair_idx]);
+                shared_buffer[vector_idx] = result;
+            }
+        }
+        ptx::hybrid_smem_store_fence();
+        __syncwarp();
+        if (tile_start + tile_vec < kHiddenVec and ptx::elect_one_sync())
+            ptx::hybrid_store_1d(destination + tile_start, shared_buffer, tile_vec * sizeof(VecT), true);
+        __syncwarp();
+    }
+}
+#endif
+
 template <bool kUseExpandedLayout, bool kAllowMultipleReduction,
           int kNumSMs,
           int kNumScaleupWarps, int kNumForwardWarps,
@@ -81,8 +136,12 @@ hybrid_combine_impl(nv_bfloat16* x,
     ptx::arrival_phase phase = 0;
     const auto mbarrier_ptr = tma_buffer.get_mbarrier_ptr();
     if (ptx::elect_one_sync())
-        ptx::mbarrier_init_with_fence(mbarrier_ptr, 1);
+        ptx::hybrid_mbarrier_init_with_fence(mbarrier_ptr, 1);
+#if USE_MUSA && EP_HYBRID_MUSA_TME
+    __syncthreads();
+#else
     __syncwarp();
+#endif
 
     // NCCL Gin handle
     // Each warp is a channel
@@ -127,6 +186,12 @@ hybrid_combine_impl(nv_bfloat16* x,
         const auto update_tails = [&](const bool& finish = false) {
             ++ update_counter;
             if (finish or update_counter == kNumScaleupUpdateInterval) {
+#if USE_MUSA && EP_HYBRID_MUSA_TME
+                if constexpr (not kUseExpandedLayout) {
+                    __syncwarp();
+                    flushInv_byp();
+                }
+#endif
                 // Wait all TMA stores to finish
                 ptx::tma_store_wait();
                 __syncwarp();
@@ -241,8 +306,9 @@ hybrid_combine_impl(nv_bfloat16* x,
                     if (ptx::elect_one_sync()) {
                         const auto load_ptr =
                             math::advance_ptr(x, static_cast<int64_t>(token_idx_in_tensor) * kNumHiddenBytes);
-                        ptx::tma_store_wait();
-                        ptx::tma_load_1d(tma_buffer.get_base_ptr(), load_ptr, mbarrier_ptr, kNumHiddenBytes);
+                        ptx::hybrid_smem_reuse_wait();
+                        if constexpr (!USE_MUSA or kUseExpandedLayout)
+                            ptx::hybrid_load_1d<true>(tma_buffer.get_base_ptr(), load_ptr, mbarrier_ptr, kNumHiddenBytes);
                     }
                     __syncwarp();
                 } else if constexpr (kAllowMultipleReduction) {
@@ -265,11 +331,11 @@ hybrid_combine_impl(nv_bfloat16* x,
                                 x, slot_idx * static_cast<int64_t>(kNumHiddenBytes));
                         },
                         /* Wait buffer release */ [=]() {
-                            ptx::tma_store_wait();
+                            ptx::hybrid_smem_reuse_wait();
                             __syncwarp();
                         }
                     );
-                    ptx::tma_store_fence();
+                    ptx::hybrid_smem_store_fence();
                     __syncwarp();
                 } else {
                     // No local reduction, send all data (expanded send)
@@ -282,22 +348,35 @@ hybrid_combine_impl(nv_bfloat16* x,
                         if (ptx::elect_one_sync()) {
                             // Load
                             const auto load_ptr = math::advance_ptr(x, static_cast<int64_t>(kDoExpandedSend ? topk_slot_idx : token_idx) * kNumHiddenBytes);
-                            ptx::tma_store_wait();
-                            ptx::tma_load_1d(tma_buffer.get_base_ptr(), load_ptr, mbarrier_ptr, kNumHiddenBytes);
+                            ptx::hybrid_smem_reuse_wait();
+                            ptx::hybrid_load_1d<true>(tma_buffer.get_base_ptr(), load_ptr, mbarrier_ptr, kNumHiddenBytes);
                             ptx::mbarrier_arrive_and_set_tx(mbarrier_ptr, kNumHiddenBytes);
                             ptx::mbarrier_wait_and_flip_phase(mbarrier_ptr, phase);
                             // NOTES: We don't need to care about `topk_weights` since we are in expand mode
-
-                            // Store
+#if !(USE_MUSA && EP_HYBRID_MUSA_TME)
                             const auto dst_token_buffer = scaleup_buffer
                                 .get_rank_buffer(k)
                                 .get_token_buffer(src_scaleout_rank_idx * kNumMaxTokensPerRank + src_token_idx);
-                            ptx::tma_store_1d(
+                            ptx::hybrid_store_1d(
                                 gin.get_sym_ptr<ncclTeamTagLsa>(dst_token_buffer.get_base_ptr(), dst_scaleup_rank_idx),
-                                tma_buffer.get_base_ptr(), token_layout.get_num_bytes<false>());
+                                tma_buffer.get_base_ptr(), token_layout.get_num_bytes<false>(),
+                                dst_scaleup_rank_idx == scaleup_rank_idx);
                             ptx::tma_store_commit();
+#endif
                         }
                         __syncwarp();
+#if USE_MUSA && EP_HYBRID_MUSA_TME
+                        const auto dst_token_buffer = scaleup_buffer
+                            .get_rank_buffer(k)
+                            .get_token_buffer(src_scaleout_rank_idx * kNumMaxTokensPerRank + src_token_idx);
+                        ptx::hybrid_store_1d_warp<true, false>(
+                            gin.get_sym_ptr<ncclTeamTagLsa>(dst_token_buffer.get_base_ptr(), dst_scaleup_rank_idx),
+                            tma_buffer.get_base_ptr(), token_layout.get_num_bytes<false>(),
+                            dst_scaleup_rank_idx == scaleup_rank_idx, lane_idx);
+                        if (ptx::elect_one_sync())
+                            ptx::tma_store_commit();
+                        __syncwarp();
+#endif
                     }
                 }
 
@@ -311,7 +390,7 @@ hybrid_combine_impl(nv_bfloat16* x,
                         value = __ldg(topk_weights + (token_idx * kNumTopk + lane_idx));
                     }
                     tma_buffer.get_topk_weights_ptr()[lane_idx] = value;
-                    ptx::tma_store_fence();
+                    ptx::hybrid_smem_store_fence();
                 }
                 __syncwarp();
 
@@ -325,11 +404,27 @@ hybrid_combine_impl(nv_bfloat16* x,
                     }
 
                     // Issue stores
-                    ptx::tma_store_1d(
+                    if constexpr (USE_MUSA and not kUseExpandedLayout)
+                        ptx::hybrid_load_1d<true>(tma_buffer.get_base_ptr(),
+                                         math::advance_ptr(x, static_cast<int64_t>(token_idx) * kNumHiddenBytes),
+                                         mbarrier_ptr, kNumHiddenBytes);
+#if !(USE_MUSA && EP_HYBRID_MUSA_TME)
+                    ptx::hybrid_store_1d(
                         token_buffer.get_base_ptr(), tma_buffer.get_base_ptr(),
-                        token_layout.get_num_bytes<false>());
+                        token_layout.get_num_bytes<false>(), dst_scaleup_rank_idx == scaleup_rank_idx);
                     ptx::tma_store_commit();
+#endif
                 }
+#if USE_MUSA && EP_HYBRID_MUSA_TME
+                if (not kDoExpandedSend) {
+                    __syncwarp();
+                    ptx::hybrid_store_1d_warp<true, false>(
+                        token_buffer.get_base_ptr(), tma_buffer.get_base_ptr(),
+                        token_layout.get_num_bytes<false>(), dst_scaleup_rank_idx == scaleup_rank_idx, lane_idx);
+                    if (ptx::elect_one_sync())
+                        ptx::tma_store_commit();
+                }
+#endif
                 #pragma unroll
                 for (int j = 0; j < kNumScaleupRanksPerLane; ++ j)
                     stored_num_tokens_sent[j] += (j * 32 + lane_idx) == dst_scaleup_rank_idx;
@@ -412,6 +507,7 @@ hybrid_combine_impl(nv_bfloat16* x,
             for (int j = 0; j < kNumScaleupRanksPerLane; ++ j)
                 stored_is_scaleup_rank_needed[j] = (scaleup_mask >> (j * 32 + lane_idx)) & 1;
 
+            bool refreshed_scaleup_tails = false;
             // Wait all tails to arrive
             comm::timeout_while<kNumTimeoutCycles>([&](const bool& is_last_check) {
                 bool arrived = true;
@@ -421,6 +517,7 @@ hybrid_combine_impl(nv_bfloat16* x,
                 if (ptx::all(arrived))
                     return true;
 
+                refreshed_scaleup_tails = true;
                 // Reload cached
                 #pragma unroll
                 for (int j = 0; j < kNumScaleupRanksPerLane; ++ j) {
@@ -445,6 +542,13 @@ hybrid_combine_impl(nv_bfloat16* x,
                 return false;
             });
 
+#if USE_MUSA
+            if (refreshed_scaleup_tails) {
+                __musa_fence_acq();
+                __syncwarp();
+            }
+#endif
+
             // Increase received count
             #pragma unroll
             for (int j = 0; j < kNumScaleupRanksPerLane; ++ j)
@@ -464,7 +568,7 @@ hybrid_combine_impl(nv_bfloat16* x,
                             continue;
 
                         // Issue TMA load, and wait
-                        ptx::tma_load_1d(
+                        ptx::hybrid_load_1d(
                             tma_buffer.get_base_ptr(), scaleup_buffer.get_rank_buffer(k).get_token_buffer(src_slot_idx).get_base_ptr(),
                             mbarrier_ptr, token_layout.get_num_bytes<false>());
                         ptx::mbarrier_arrive_and_set_tx(mbarrier_ptr, token_layout.get_num_bytes<false>());
@@ -474,7 +578,7 @@ hybrid_combine_impl(nv_bfloat16* x,
                         const auto recv_buffer_ptr = scaleout_recv_buffer.get_rank_buffer(k).get_token_buffer(src_token_idx).get_base_ptr();
                         const auto send_buffer_ptr = src_scaleout_rank_idx == scaleout_rank_idx ?
                             recv_buffer_ptr : scaleout_send_buffer.get_rank_buffer(k).get_token_buffer(i).get_base_ptr();
-                        ptx::tma_store_1d(send_buffer_ptr, tma_buffer.get_base_ptr(), token_layout.get_num_bytes<false>());
+                        ptx::hybrid_store_1d(send_buffer_ptr, tma_buffer.get_base_ptr(), token_layout.get_num_bytes<false>(), true);
                         ptx::tma_store_commit();
                         ptx::tma_store_wait();
 
@@ -517,32 +621,6 @@ hybrid_combine_impl(nv_bfloat16* x,
                     }
                 );
 
-                // Do reduce
-                constexpr int kUnrollFactor = get_max_unroll_factor<kHiddenVec, kAdjustRegisters ? 8 : 4>();
-                combine_reduce<kHiddenVec, kUnrollFactor, math::constexpr_ceil_div(kNumTopk, kNumScaleoutRanks)>(
-                    lane_idx, topk_slot_idx, static_cast<combine_vec_t*>(tma_buffer.get_base_ptr()),
-                    /* Get source base */ [=](const int& slot_idx) {
-                        return static_cast<combine_vec_t*>(scaleup_buffer.get_token_buffer(slot_idx, true).get_base_ptr());
-                    },
-                    /* Wait buffer release */ [=]() {
-                        flush_last_tma_and_issue_rdma();
-                    }
-                );
-
-                // Merge topk weights
-                // NOTES: the slot indices must follow the master lane
-                stored_src_buffer_idx = ptx::exchange(
-                    stored_src_buffer_idx, ptx::get_master_lane_idx(ptx::match(stored_src_scaleup_rank_idx)));
-                if (stored_src_scaleup_rank_idx >= 0) {
-                    tma_buffer.get_topk_weights_ptr()[lane_idx] =
-                        scaleup_buffer.get_token_buffer(stored_src_buffer_idx, true)
-                                    .get_topk_weights_ptr()[lane_idx];
-                }
-                ptx::tma_store_fence();
-                __syncwarp(); // Necessary to let the leader lane see the writes
-
-                // Assign send and receive buffers
-                // NOTES: as we only have 1 destination, we will use "send" as "recv" for local transfer
                 int scaleout_recv_buffer_rank_idx;
                 if constexpr (kUseScaleoutRankLayout) {
                     scaleout_recv_buffer_rank_idx = scaleout_rank_idx;
@@ -555,11 +633,67 @@ hybrid_combine_impl(nv_bfloat16* x,
                     recv_token_buffer :
                     scaleout_send_buffer.get_token_buffer(i);
 
+                // Do reduce
+                constexpr int kUnrollFactor = get_max_unroll_factor<kHiddenVec, kAdjustRegisters ? 8 : 4>();
+                const auto get_source = [=](const int& slot_idx) {
+                    return static_cast<combine_vec_t*>(scaleup_buffer.get_token_buffer(slot_idx, true).get_base_ptr());
+                };
+#if USE_MUSA && EP_HYBRID_MUSA_TME
+                if constexpr (kNumHiddenBytes >= 8192) {
+                    __syncwarp();
+                    hybrid_tme_reduce_tiles<kHiddenVec>(
+                        static_cast<combine_vec_t*>(send_token_buffer.get_base_ptr()),
+                        static_cast<combine_vec_t*>(tma_buffer.get_base_ptr()), tma_buffer.get_mbarrier_ptr(),
+                        topk_slot_idx, get_source, flush_last_tma_and_issue_rdma, lane_idx);
+                } else
+#endif
+                {
+                combine_reduce<kHiddenVec, kUnrollFactor, math::constexpr_ceil_div(kNumTopk, kNumScaleoutRanks)>(
+                    lane_idx, topk_slot_idx, static_cast<combine_vec_t*>(tma_buffer.get_base_ptr()),
+                    /* Get source base */ [=](const int& slot_idx) {
+                        return static_cast<combine_vec_t*>(scaleup_buffer.get_token_buffer(slot_idx, true).get_base_ptr());
+                    },
+                    /* Wait buffer release */ [=]() {
+                        flush_last_tma_and_issue_rdma();
+                    }
+                );
+                }
+
+                // Merge topk weights
+                // NOTES: the slot indices must follow the master lane
+                stored_src_buffer_idx = ptx::exchange(
+                    stored_src_buffer_idx, ptx::get_master_lane_idx(ptx::match(stored_src_scaleup_rank_idx)));
+                if (stored_src_scaleup_rank_idx >= 0) {
+                    tma_buffer.get_topk_weights_ptr()[lane_idx] =
+                        scaleup_buffer.get_token_buffer(stored_src_buffer_idx, true)
+                                    .get_topk_weights_ptr()[lane_idx];
+                }
+                ptx::hybrid_smem_store_fence();
+                __syncwarp(); // Necessary to let the leader lane see the writes
+
                 // Write into scale-out send buffer or local rank recv buffer bypass
                 if (ptx::elect_one_sync()) {
-                    ptx::tma_store_1d(send_token_buffer.get_base_ptr(), tma_buffer.get_base_ptr(),
-                                    token_layout.get_num_bytes<false>());
+#if USE_MUSA && EP_HYBRID_MUSA_TME
+                    if constexpr (kNumHiddenBytes >= 8192) {
+                        constexpr int kLastTileBytes = (kNumHiddenBytes - 1) % 4096 + 1;
+                        const int metadata_bytes = token_layout.get_num_bytes<false>() - kNumHiddenBytes;
+                        auto* metadata_destination = reinterpret_cast<volatile uint32_t*>(
+                            static_cast<char*>(tma_buffer.get_base_ptr()) + kLastTileBytes);
+                        const auto* metadata_source = static_cast<const volatile uint32_t*>(
+                            static_cast<const void*>(tma_buffer.get_metadata_ptr()));
+                        for (int metadata_idx = 0; metadata_idx < metadata_bytes / 4; ++metadata_idx)
+                            metadata_destination[metadata_idx] = metadata_source[metadata_idx];
+                        ptx::hybrid_smem_store_fence();
+                        ptx::hybrid_store_1d(
+                            static_cast<char*>(send_token_buffer.get_base_ptr()) + kNumHiddenBytes - kLastTileBytes,
+                            tma_buffer.get_base_ptr(), kLastTileBytes + metadata_bytes, true);
+                    } else
+#endif
+                    {
+                    ptx::hybrid_store_1d(send_token_buffer.get_base_ptr(), tma_buffer.get_base_ptr(),
+                                        token_layout.get_num_bytes<false>(), true);
                     ptx::tma_store_commit();
+                    }
                 }
                 __syncwarp();
 

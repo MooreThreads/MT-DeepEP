@@ -1,5 +1,5 @@
 import argparse
-import torch
+import torch, torch_musa
 import torch.distributed as dist
 
 import deep_ep

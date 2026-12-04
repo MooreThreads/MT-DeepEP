@@ -1,7 +1,7 @@
 import functools
 import os
 import math
-import torch
+import torch, torch_musa
 import torch.distributed as dist
 from typing import Callable, Optional, Tuple, Union, List, Sequence
 from contextlib import contextmanager
@@ -172,7 +172,7 @@ class EPHandle:
             tensor_dim0_after_expand = recv_x.shape[0]
 
             expert_token_idx_start = self.psum_num_recv_tokens_per_expert - self.num_unaligned_recv_tokens_per_expert
-            token_idx2expert_idx = torch.bucketize(torch.arange(tensor_dim0_after_expand, device='cuda'),
+            token_idx2expert_idx = torch.bucketize(torch.arange(tensor_dim0_after_expand, device='musa'),
                                                    expert_token_idx_start[1:], right=True, out_int32=False)
             sort_keys_for_expanded_tensors = token_idx2expert_idx * src_token_global_index_max_x2
 
@@ -289,7 +289,7 @@ class ElasticBuffer:
 
             # Add 4 GiB of slack for the workspace
             num_registered_bytes = num_gpu_bytes + num_cpu_bytes * num_max_local_ranks + (1 << 32)
-            num_total_gpu_bytes = torch.cuda.get_device_properties('cuda').total_memory
+            num_total_gpu_bytes = torch.musa.get_device_properties('musa').total_memory
             if num_registered_bytes > num_total_gpu_bytes:
                 # NCCL aligns the stride up to 4 GiB internally.
                 win_stride = align(num_registered_bytes, 1 << 32)
@@ -362,9 +362,10 @@ class ElasticBuffer:
         self.num_rdma_ranks, self.num_nvlink_ranks = self.get_physical_domain_size()
 
         # Call a barrier to ensure initialization visibility for all peers
-        torch.cuda.synchronize()
-        group.barrier()
-        torch.cuda.synchronize()
+        torch.musa.synchronize()
+        # group.barrier()
+        dist.barrier(group=group)
+        torch.musa.synchronize()
 
     def destroy(self) -> None:
         """
@@ -500,7 +501,7 @@ class ElasticBuffer:
 
         Arguments:
             use_comm_stream: whether to use the communication stream (otherwise uses the current compute stream).
-            with_cpu_sync: whether to also call `cudaDeviceSynchronize` before and after the barrier.
+            with_cpu_sync: whether to also call `musaDeviceSynchronize` before and after the barrier.
             sequential: whether to run the scaleout and scaleup barriers sequentially (on a single SM) instead of
                 in parallel across SMs. Sequential mode provides better synchronization guarantees,
                 mainly used for test synchronization.
@@ -529,7 +530,7 @@ class ElasticBuffer:
     @staticmethod
     def capture() -> EventHandle:
         """
-        Capture a CUDA event on the current stream, i.e. `torch.cuda.current_stream()`.
+        Capture a CUDA event on the current stream, i.e. `torch.musa.current_stream()`.
 
         Returns:
             event_handle: the captured event handle.
@@ -544,7 +545,7 @@ class ElasticBuffer:
             stream: the communication stream.
         """
         ts: torch.Stream = self.runtime.get_comm_stream()
-        return torch.cuda.Stream(stream_id=ts.stream_id, device_index=ts.device_index, device_type=ts.device_type)
+        return torch.musa.Stream(stream_id=ts.stream_id, device_index=ts.device_index, device_type=ts.device_type)
 
     def get_physical_domain_size(self) -> Tuple[int, int]:
         """
@@ -620,7 +621,7 @@ class ElasticBuffer:
         Arguments:
             t: the tensor to send, must be contiguous and fit within `num_max_tensor_bytes`.
             dst_rank_idx: the destination rank index (must be prev or next rank in the ring).
-            num_sms: the number of SMs to use (0 for all SMs).
+            num_sms: the number of SMs to use (0 for the default configured by the runtime).
         """
         self.runtime.pp_send(t, dst_rank_idx, num_sms)
 
@@ -631,7 +632,7 @@ class ElasticBuffer:
         Arguments:
             t: the output tensor to receive into, must be contiguous and fit within `num_max_tensor_bytes`.
             src_rank_idx: the source rank index (must be prev or next rank in the ring).
-            num_sms: the number of SMs to use (0 for all SMs).
+            num_sms: the number of SMs to use (0 for the default configured by the runtime).
         """
         self.runtime.pp_recv(t, src_rank_idx, num_sms)
 
@@ -813,7 +814,7 @@ class ElasticBuffer:
 
         # Calculate SM count
         # NOTES: will try to use more SMs if not overlap with compute
-        num_device_sms = torch.cuda.get_device_properties('cuda').multi_processor_count
+        num_device_sms = torch.musa.get_device_properties('musa').multi_processor_count
         num_sms = num_device_sms  # No traffic, e.g., EP=1
         if bounded_traffic > 0:
             num_sms = max(

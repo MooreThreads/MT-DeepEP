@@ -39,6 +39,7 @@ def find_cuda_home() -> str:
             cuda_home = '/usr/local/cuda'
             if not os.path.exists(cuda_home):
                 cuda_home = None
+    cuda_home = '/usr/local/musa'
     assert cuda_home is not None
     return cuda_home
 
@@ -48,6 +49,7 @@ def check_nccl_so():
     Verify that the NCCL library loaded at runtime matches the linked version.
     Aborts if duplicate NCCL libraries are found or if versions mismatch.
     """
+    return
     if int(os.environ.get('EP_SUPPRESS_NCCL_CHECK', 0)):
         return
 

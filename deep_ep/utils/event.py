@@ -1,4 +1,4 @@
-import torch
+import torch, torch_musa
 from typing import Any, Optional, Tuple, Callable
 
 # noinspection PyUnresolvedReferences
@@ -38,7 +38,7 @@ class EventOverlap:
 
     def current_stream_wait(self, release_handle: bool = False) -> None:
         """
-        The current stream `torch.cuda.current_stream()` waits for the event to be finished.
+        The current stream `torch.musa.current_stream()` waits for the event to be finished.
         """
         assert self.event is not None
         self.event.current_stream_wait()

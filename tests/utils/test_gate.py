@@ -1,4 +1,4 @@
-import torch
+import torch, torch_musa
 
 from deep_ep.utils.math import ceil_div
 from deep_ep.utils.gate import get_unbalanced_scores
@@ -15,7 +15,7 @@ def test_unbalanced_scores():
                         continue
                     for ratio in [1.0, 2.0, 4.0]:
                         for precise in [1, 0]:
-                            total_rank_count = torch.zeros(num_ranks, device='cuda')
+                            total_rank_count = torch.zeros(num_ranks, device='musa')
 
                             # This is the requirement from precise generation algorithm
                             lower_bound_per_token = max(1, ceil_div(num_topk, num_experts_per_rank))
@@ -30,7 +30,7 @@ def test_unbalanced_scores():
                                 topk_idx = topk_idx // num_experts_per_rank
                                 row_indices = torch.arange(num_tokens).unsqueeze(1).expand(num_tokens, num_topk).flatten()
                                 topk_idx = topk_idx.flatten()
-                                rank_count = torch.zeros((num_tokens, num_ranks), device='cuda')
+                                rank_count = torch.zeros((num_tokens, num_ranks), device='musa')
                                 rank_count[row_indices, topk_idx] = 1
                                 rank_count = rank_count.sum(dim=0)
                                 total_rank_count += rank_count
