@@ -829,7 +829,7 @@ struct Vec {
 // OPTIMIZED: Use int32_t for row_id_map (2x memory savings vs int64_t)
 template <typename SrcDtype, bool WITH_TOPK = true>
 __global__ void moe_permute_mask_kernel_tme(
-    MUtensorDescriptor out_dev_tensorDesc,
+    void* output,
     MUtensorDescriptor in_dev_tensorDesc,
     MUtensorDescriptor map_dev_tensorDesc,
     const int num_tokens,
@@ -889,7 +889,9 @@ __global__ void moe_permute_mask_kernel_tme(
                 int st_slot = dst_row_vec.data.elt[i];
                 int st_pos = st_slot * hidden_size;
                 
-                __musa::memcpy(smem, &out_dev_tensorDesc, st_dim, st_pos);
+                __musa::memcpy_blk(
+                    smem, reinterpret_cast<SrcDtype*>(output) + st_pos,
+                    st_dim * sizeof(SrcDtype));
 
                 if constexpr (WITH_TOPK) {
                     if (tidx < num_topk) {
@@ -920,9 +922,9 @@ __global__ void moe_permute_mask_kernel_tme(
 // OPTIMIZED: Fused FP8 permute kernel with int32 row_id_map
 template <typename TokenDtype, typename ScaleDtype, bool WITH_TOPK = true>
 __global__ void moe_permute_fp8_fused_kernel_tme(
-    MUtensorDescriptor token_out_tensorDesc,
+    void* output_tokens,
     MUtensorDescriptor token_in_tensorDesc,
-    MUtensorDescriptor scale_out_tensorDesc,
+    void* output_scales,
     MUtensorDescriptor scale_in_tensorDesc,
     MUtensorDescriptor map_dev_tensorDesc,
     const int num_tokens,
@@ -1002,11 +1004,15 @@ __global__ void moe_permute_fp8_fused_kernel_tme(
                 
                 // Copy tokens
                 int st_pos_token = st_slot * hidden_size;
-                __musa::memcpy(smem_token, &token_out_tensorDesc, hidden_size, st_pos_token);
+                __musa::memcpy_blk(
+                    smem_token, reinterpret_cast<TokenDtype*>(output_tokens) + st_pos_token,
+                    hidden_size * sizeof(TokenDtype));
                 
                 // Copy scales
                 int st_pos_scale = st_slot * num_scales;
-                __musa::memcpy(smem_scale, &scale_out_tensorDesc, num_scales, st_pos_scale);
+                __musa::memcpy_blk(
+                    smem_scale, reinterpret_cast<ScaleDtype*>(output_scales) + st_pos_scale,
+                    num_scales * sizeof(ScaleDtype));
 
                 // Process topk_idx and topk_weights (only once, not per scale)
                 if constexpr (WITH_TOPK) {
@@ -1044,6 +1050,7 @@ __global__ void moe_unpermute_mask_kernel_tme(
     float* __restrict__ out_topk_weights_ptr,
     const int num_tokens,
     const int num_experts,
+    const int num_ranks,
     const int hidden_size,
     const int num_topk,
     const int stride_input_token,
@@ -1062,37 +1069,65 @@ __global__ void moe_unpermute_mask_kernel_tme(
 
     extern __shared__ IdxDtype smem[];
 
-    __shared__ IdxDtype valid_experts[MAX_ACE_NUM_TOPK];
-    __shared__ int valid_expert_count;
+    __shared__ IdxDtype row_by_rank[MAX_ACE_NUM_RANK_ROWS];
+    __shared__ IdxDtype row_candidates[128];
 
-    if(threadIdx.x < MAX_ACE_NUM_TOPK){
-        valid_experts[threadIdx.x] = -1;
-    }
-    if(threadIdx.x == 0){
-        valid_expert_count = 0;
+    if(threadIdx.x < MAX_ACE_NUM_RANK_ROWS){
+        row_by_rank[threadIdx.x] = -1;
     }
     __syncthreads_lm();
 
-    // All threads scan experts and load to shared memory
+    // Load row_id_map to shared memory in parallel.
     for (int expert_id = threadIdx.x; expert_id < num_experts; expert_id += blockDim.x){
         memcpy_global2shared(smem + expert_id, const_cast<IdxDtype*>(row_id_map_ptr + token_id * num_experts + expert_id), 1);
+    }
+    __syncthreads_lm();
 
-        if(smem[expert_id] != -1){
-            int pos = atomicAdd(&valid_expert_count, 1);
-            if(pos < MAX_ACE_NUM_TOPK){
-                valid_experts[pos] = smem[expert_id];
+    // ACE routing has at most one aggregate row per destination rank. Split
+    // the 128 threads into eight deterministic 16-thread rank groups. Each
+    // lane scans only its rank's experts, then the group leader selects the
+    // unique row in lane order. This preserves parallel discovery without
+    // putting contended atomics or a sort on every hidden block.
+    const int num_experts_per_rank = num_experts / num_ranks;
+    constexpr int threads_per_rank = 128 / MAX_ACE_NUM_RANK_ROWS;
+    const int rank_id = threadIdx.x / threads_per_rank;
+    const int rank_lane = threadIdx.x % threads_per_rank;
+    IdxDtype candidate = -1;
+    if (rank_id < num_ranks) {
+        const int expert_begin = rank_id * num_experts_per_rank;
+        const int expert_end = expert_begin + num_experts_per_rank;
+        for (int expert_id = expert_begin + rank_lane;
+             expert_id < expert_end;
+             expert_id += threads_per_rank){
+            int row_id = smem[expert_id];
+            if(row_id != -1){
+                candidate = row_id;
             }
         }
+    }
+    row_candidates[threadIdx.x] = candidate;
+    __syncthreads_lm();
+
+    if(threadIdx.x < num_ranks){
+        IdxDtype rank_row = -1;
+        #pragma unroll
+        for(int lane = 0; lane < threads_per_rank; lane++){
+            IdxDtype lane_row = row_candidates[threadIdx.x * threads_per_rank + lane];
+            if(lane_row != -1){
+                rank_row = lane_row;
+            }
+        }
+        row_by_rank[threadIdx.x] = rank_row;
     }
     __syncthreads_lm();
 
     ComputeVec acc_vec = 0.0f;
     if (tidx_vlen < hidden_size) {
         #pragma unroll
-        for(int i = 0; i < MAX_ACE_NUM_TOPK; i++){
-            if(valid_experts[i] != -1){
+        for(int i = 0; i < MAX_ACE_NUM_RANK_ROWS; i++){
+            if(row_by_rank[i] != -1){
                 int src_offset =
-                    valid_experts[i] * stride_input_token + tidx_vlen * stride_input_hidden;
+                    row_by_rank[i] * stride_input_token + tidx_vlen * stride_input_hidden;
                 DtypeVec src_val_vec = (Dtype)(0.0f);
                 src_val_vec.load_from(in_ptr + src_offset);
 
@@ -1115,9 +1150,9 @@ __global__ void moe_unpermute_mask_kernel_tme(
         if (blockIdx.x == 0 && threadIdx.x < num_topk) {
             float weight_sum = 0.0f;
             #pragma unroll
-            for(int i = 0; i < MAX_ACE_NUM_TOPK; i++){
-                if(valid_experts[i] != -1){
-                    int src_offset = valid_experts[i] * num_topk + threadIdx.x;
+            for(int i = 0; i < MAX_ACE_NUM_RANK_ROWS; i++){
+                if(row_by_rank[i] != -1){
+                    int src_offset = row_by_rank[i] * num_topk + threadIdx.x;
                     weight_sum += topk_weights_ptr[src_offset];
                 }
             }
@@ -1138,7 +1173,6 @@ void moe_permute_mask_kernel_launch(
     if(num_tokens == 0) return;
     
     MUtensorDescriptor intensorDesc;
-    MUtensorDescriptor outtensorDesc;
     MUtensorDescriptor maptensorDesc;
     
     MUtensorDescriptorDataType tensorDataType;
@@ -1163,10 +1197,6 @@ void moe_permute_mask_kernel_launch(
     const uint64_t in_globalDim[5] = {static_cast<uint64_t>(hidden_size) * num_tokens, 1, 1, 1, 1};
     const uint64_t in_globalStrides[4] = {0, 0, 0, 0};
     
-    // Output tensor: [num_out_tokens * hidden_size]
-    const uint64_t out_globalDim[5] = {static_cast<uint64_t>(hidden_size) * num_out_tokens, 1, 1, 1, 1};
-    const uint64_t out_globalStrides[4] = {0, 0, 0, 0};
-    
     // Map tensor: [num_tokens * num_experts]
     const uint64_t map_globalDim[5] = {static_cast<uint64_t>(num_experts) * num_tokens, 1, 1, 1, 1};
     const uint64_t map_globalStrides[4] = {0, 0, 0, 0};
@@ -1182,13 +1212,6 @@ void moe_permute_mask_kernel_launch(
         throw std::runtime_error("Failed to encode input tensor descriptor");
     }
     
-    res = muTensorDescriptorEncode(&outtensorDesc, tensorDataType, tensorRank,
-                                    output, out_globalDim, out_globalStrides,
-                                    interleave, oobConstantFill);
-    if (res != MUSA_SUCCESS) {
-        throw std::runtime_error("Failed to encode output tensor descriptor");
-    }
-
     res = muTensorDescriptorEncode(&maptensorDesc, mapDataType, tensorRank,
                                     const_cast<void*>(row_id_map), map_globalDim, map_globalStrides,
                                     interleave, oobConstantFill);
@@ -1210,7 +1233,7 @@ void moe_permute_mask_kernel_launch(
             int smem_size = hidden_size_aligned + num_experts * sizeof(int32_t);  // OPTIMIZED: int32 instead of int64
             if (has_topk) {
                 moe_permute_mask_kernel_tme<__mt_bfloat16, true><<<grid, block, smem_size, stream>>>(
-                    outtensorDesc, intensorDesc, maptensorDesc,
+                    output, intensorDesc, maptensorDesc,
                     num_tokens, num_experts, hidden_size,
                     num_experts_per_rank, num_topk,
                     static_cast<int64_t*>(const_cast<void*>(topk_idx)),
@@ -1220,7 +1243,7 @@ void moe_permute_mask_kernel_launch(
                 );
             } else {
                 moe_permute_mask_kernel_tme<__mt_bfloat16, false><<<grid, block, smem_size, stream>>>(
-                    outtensorDesc, intensorDesc, maptensorDesc,
+                    output, intensorDesc, maptensorDesc,
                     num_tokens, num_experts, hidden_size,
                     num_experts_per_rank, num_topk,
                     static_cast<int64_t*>(const_cast<void*>(topk_idx)),
@@ -1236,7 +1259,7 @@ void moe_permute_mask_kernel_launch(
             int smem_size = hidden_size_aligned + num_experts * sizeof(int32_t);  // OPTIMIZED: int32 instead of int64
             if (has_topk) {
                 moe_permute_mask_kernel_tme<float, true><<<grid, block, smem_size, stream>>>(
-                    outtensorDesc, intensorDesc, maptensorDesc,
+                    output, intensorDesc, maptensorDesc,
                     num_tokens, num_experts, hidden_size,
                     num_experts_per_rank, num_topk,
                     static_cast<int64_t*>(const_cast<void*>(topk_idx)),
@@ -1246,7 +1269,7 @@ void moe_permute_mask_kernel_launch(
                 );
             } else {
                 moe_permute_mask_kernel_tme<float, false><<<grid, block, smem_size, stream>>>(
-                    outtensorDesc, intensorDesc, maptensorDesc,
+                    output, intensorDesc, maptensorDesc,
                     num_tokens, num_experts, hidden_size,
                     num_experts_per_rank, num_topk,
                     static_cast<int64_t*>(const_cast<void*>(topk_idx)),
@@ -1281,8 +1304,8 @@ void moe_permute_fp8_unified_kernel_launch(
     if ((token_dtype == SCALAR_TYPE_FLOAT8_E4M3FN || token_dtype == SCALAR_TYPE_FLOAT8_E5M2) && scale_dtype == SCALAR_TYPE_FLOAT32) {
      //if (token_dtype == 0) {
         // Encode tensor descriptors
-        MUtensorDescriptor token_in_tensorDesc, token_out_tensorDesc;
-        MUtensorDescriptor scale_in_tensorDesc, scale_out_tensorDesc;
+        MUtensorDescriptor token_in_tensorDesc;
+        MUtensorDescriptor scale_in_tensorDesc;
         MUtensorDescriptor map_tensorDesc;
         
         MUtensorDescriptorDataType token_dataType = MU_TENSOR_DESCRIPTOR_DATA_TYPE_INT8;
@@ -1294,27 +1317,17 @@ void moe_permute_fp8_unified_kernel_launch(
         
         // Token tensors
         const uint64_t token_in_globalDim[5] = {static_cast<uint64_t>(hidden_size) * num_tokens, 1, 1, 1, 1};
-        const uint64_t token_out_globalDim[5] = {static_cast<uint64_t>(hidden_size) * num_out_tokens, 1, 1, 1, 1};
         const uint64_t strides[4] = {0, 0, 0, 0};
         
         muTensorDescriptorEncode(&token_in_tensorDesc, token_dataType, tensorRank,
                                 const_cast<void*>(input_tokens), token_in_globalDim, strides,
                                 interleave, oobConstantFill);
-        muTensorDescriptorEncode(&token_out_tensorDesc, token_dataType, tensorRank,
-                                output_tokens, token_out_globalDim, strides,
-                                interleave, oobConstantFill);
-        
         // Scale tensors
         const uint64_t scale_in_globalDim[5] = {static_cast<uint64_t>(num_scales) * num_tokens, 1, 1, 1, 1};
-        const uint64_t scale_out_globalDim[5] = {static_cast<uint64_t>(num_scales) * num_out_tokens, 1, 1, 1, 1};
         
         muTensorDescriptorEncode(&scale_in_tensorDesc, scale_dataType, tensorRank,
                                 const_cast<void*>(input_scales), scale_in_globalDim, strides,
                                 interleave, oobConstantFill);
-        muTensorDescriptorEncode(&scale_out_tensorDesc, scale_dataType, tensorRank,
-                                output_scales, scale_out_globalDim, strides,
-                                interleave, oobConstantFill);
-        
         // Map tensor
         const uint64_t map_globalDim[5] = {static_cast<uint64_t>(num_experts) * num_tokens, 1, 1, 1, 1};
         muTensorDescriptorEncode(&map_tensorDesc, map_dataType, tensorRank,
@@ -1338,8 +1351,8 @@ void moe_permute_fp8_unified_kernel_launch(
         
         if (has_topk) {
             moe_permute_fp8_fused_kernel_tme<__mt_fp8_e4m3, float, true><<<grid, block, smem_size, stream>>>(
-                token_out_tensorDesc, token_in_tensorDesc,
-                scale_out_tensorDesc, scale_in_tensorDesc,
+                output_tokens, token_in_tensorDesc,
+                output_scales, scale_in_tensorDesc,
                 map_tensorDesc,
                 num_tokens, num_experts, hidden_size, num_scales,
                 num_experts_per_rank, num_topk,
@@ -1350,8 +1363,8 @@ void moe_permute_fp8_unified_kernel_launch(
             );
         } else {
             moe_permute_fp8_fused_kernel_tme<__mt_fp8_e4m3, float, false><<<grid, block, smem_size, stream>>>(
-                token_out_tensorDesc, token_in_tensorDesc,
-                scale_out_tensorDesc, scale_in_tensorDesc,
+                output_tokens, token_in_tensorDesc,
+                output_scales, scale_in_tensorDesc,
                 map_tensorDesc,
                 num_tokens, num_experts, hidden_size, num_scales,
                 num_experts_per_rank, num_topk,
@@ -1386,10 +1399,12 @@ void moe_permute_fp8_unified_kernel_launch(
 void moe_unpermute_mask_kernel_launch(
     void* output, const void* input, const void* row_id_map,
     const void* topk_weights, void* out_topk_weights,
-    int num_tokens, int num_experts, int hidden_size, int num_topk,
+    int num_tokens, int num_experts, int num_ranks, int hidden_size, int num_topk,
     musaStream_t stream,
     int dtype) {
     if(num_tokens == 0) return;
+    EP_HOST_ASSERT(num_ranks > 0 and num_ranks <= static_cast<int>(MAX_ACE_NUM_RANK_ROWS));
+    EP_HOST_ASSERT(num_experts % num_ranks == 0);
     
     const int stride_input_token = hidden_size;
     const int stride_input_hidden = 1;
@@ -1420,6 +1435,7 @@ void moe_unpermute_mask_kernel_launch(
                 static_cast<float*>(out_topk_weights),
                 num_tokens,
                 num_experts,
+                num_ranks,
                 hidden_size,
                 num_topk,
                 stride_input_token,
@@ -1436,6 +1452,7 @@ void moe_unpermute_mask_kernel_launch(
                 nullptr,
                 num_tokens,
                 num_experts,
+                num_ranks,
                 hidden_size,
                 num_topk,
                 stride_input_token,
@@ -1463,6 +1480,7 @@ void moe_unpermute_mask_kernel_launch(
                 static_cast<float*>(out_topk_weights),
                 num_tokens,
                 num_experts,
+                num_ranks,
                 hidden_size,
                 num_topk,
                 stride_input_token,
@@ -1479,6 +1497,7 @@ void moe_unpermute_mask_kernel_launch(
                 nullptr,
                 num_tokens,
                 num_experts,
+                num_ranks,
                 hidden_size,
                 num_topk,
                 stride_input_token,
@@ -1506,6 +1525,7 @@ void moe_unpermute_mask_kernel_launch(
                 static_cast<float*>(out_topk_weights),
                 num_tokens,
                 num_experts,
+                num_ranks,
                 hidden_size,
                 num_topk,
                 stride_input_token,
@@ -1522,6 +1542,7 @@ void moe_unpermute_mask_kernel_launch(
                 nullptr,
                 num_tokens,
                 num_experts,
+                num_ranks,
                 hidden_size,
                 num_topk,
                 stride_input_token,
@@ -1549,6 +1570,7 @@ void moe_unpermute_mask_kernel_launch(
                 static_cast<float*>(out_topk_weights),
                 num_tokens,
                 num_experts,
+                num_ranks,
                 hidden_size,
                 num_topk,
                 stride_input_token,
@@ -1565,6 +1587,7 @@ void moe_unpermute_mask_kernel_launch(
                 nullptr,
                 num_tokens,
                 num_experts,
+                num_ranks,
                 hidden_size,
                 num_topk,
                 stride_input_token,

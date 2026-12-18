@@ -471,9 +471,9 @@ void Buffer::sync(const std::vector<int>& device_ids,
         std::memcpy(&id_tmp, ace_root_unique_id_str.data(), sizeof(id_tmp));
         CHECK_MCCL(mcclAceCommInitRank(&ace_comm, num_ranks, id_tmp, rank));
 
-        alloc_token_num = alloc_token_num == 0 ? MAX_TOKEN_NUM : alloc_token_num;
-        alloc_hidden_size = alloc_hidden_size == 0 ? MAX_ACE_HIDDEN_SIZE : alloc_hidden_size;
-        alloc_num_topk = alloc_num_topk == 0 ? MAX_ACE_NUM_TOPK : alloc_num_topk;
+        alloc_token_num = alloc_token_num == 0 ? DEFAULT_ACE_TOKEN_NUM : alloc_token_num;
+        alloc_hidden_size = alloc_hidden_size == 0 ? DEFAULT_ACE_HIDDEN_SIZE : alloc_hidden_size;
+        alloc_num_topk = alloc_num_topk == 0 ? DEFAULT_ACE_NUM_TOPK : alloc_num_topk;
         alloc_num_scales = alloc_hidden_size / 128;
 
         IntranodeCombineLayout combine_layout(alloc_token_num, alloc_hidden_size, alloc_num_topk, true);
@@ -606,6 +606,7 @@ Buffer::intranode_ace_dispatch(const torch::Tensor& x,
 
     EP_HOST_ASSERT(x.size(0) <= alloc_token_num);
     EP_HOST_ASSERT(x.size(1) <= alloc_hidden_size);
+    EP_HOST_ASSERT(static_cast<uint64_t>(num_topk) <= alloc_num_topk);
 
     int num_scales = 0;
     if (x_scales.has_value()) {
@@ -839,7 +840,7 @@ Buffer::intranode_ace_combine(const torch::Tensor& input_x,
         output.data_ptr(), recv_x.data_ptr(), row_id_map_non_trans.data_ptr(),
         combined_topk_weights.has_value() ? combined_topk_weights->data_ptr() : nullptr,
         unpermuted_topk_weights.has_value() ? unpermuted_topk_weights->data_ptr() : nullptr,
-        num_tokens, num_experts, hidden, num_topk,
+        num_tokens, num_experts, num_ranks, hidden, num_topk,
         comm_stream, static_cast<int>(x.scalar_type()));
 
     // Synchronize before returning to Python layer (which uses compute_stream by default)

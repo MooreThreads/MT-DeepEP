@@ -310,7 +310,12 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                             explicitly_destroy=True,
                             allow_mnnvl=args.allow_mnnvl,
                             use_fabric=args.use_fabric,
-                            use_ace=args.use_ace)
+                            use_ace=args.use_ace,
+                            # ACE's registered buffers must cover the test shape.  The
+                            # zero defaults are retained for the non-ACE path.
+                            token_num=(args.num_tokens if args.use_ace else 0),
+                            hidden_size=(args.hidden if args.use_ace else 0),
+                            num_topk=(args.num_topk if args.use_ace else 0))
     torch.manual_seed(rank)
 
     num_sms = 48
