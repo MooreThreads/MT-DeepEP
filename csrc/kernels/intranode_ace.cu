@@ -1093,14 +1093,16 @@ __global__ void moe_unpermute_mask_kernel_tme(
     const int rank_id = threadIdx.x / threads_per_rank;
     const int rank_lane = threadIdx.x % threads_per_rank;
     IdxDtype candidate = -1;
-    const int expert_begin = rank_id * num_experts_per_rank;
-    const int expert_end = expert_begin + num_experts_per_rank;
-    for (int expert_id = expert_begin + rank_lane;
-         expert_id < expert_end;
-         expert_id += threads_per_rank){
-        int row_id = smem[expert_id];
-        if(row_id != -1){
-            candidate = row_id;
+    if (rank_id < num_ranks) {
+        const int expert_begin = rank_id * num_experts_per_rank;
+        const int expert_end = expert_begin + num_experts_per_rank;
+        for (int expert_id = expert_begin + rank_lane;
+             expert_id < expert_end;
+             expert_id += threads_per_rank){
+            int row_id = smem[expert_id];
+            if(row_id != -1){
+                candidate = row_id;
+            }
         }
     }
     row_candidates[threadIdx.x] = candidate;
