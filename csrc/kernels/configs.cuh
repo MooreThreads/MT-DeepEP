@@ -29,12 +29,20 @@
 #define SCALAR_TYPE_FLOAT32 6
 
 constexpr uint32_t MAX_ACE_BATCH_SIZE = 4;
-constexpr uint64_t MAX_TOKEN_NUM = 8192;
-constexpr uint64_t MAX_ACE_HIDDEN_SIZE = 7168;
-constexpr uint64_t MAX_ACE_NUM_TOPK = 8;
-constexpr uint64_t MAX_ACE_NUM_SCALES = MAX_ACE_HIDDEN_SIZE / 128;
-constexpr uint64_t NUM_COMBINE_INPUT_BYTES_PER_ZCOPY_BUFFER  = 8 * MAX_TOKEN_NUM * 16384;
-constexpr uint64_t NUM_DISPATCH_INPUT_BYTES_PER_ZCOPY_BUFFER = 8 * MAX_TOKEN_NUM * 16384;
+// Defaults used when the caller does not provide ACE allocation dimensions.
+// Runtime token/hidden sizes are validated against the allocation selected by
+// the caller and are not capped by these values.
+constexpr uint64_t DEFAULT_ACE_TOKEN_NUM = 8192;
+constexpr uint64_t DEFAULT_ACE_HIDDEN_SIZE = 7168;
+// Default allocation for callers that do not provide alloc_num_topk.  The
+// actual raw top-k value is runtime-configured and is not capped here.
+constexpr uint64_t DEFAULT_ACE_NUM_TOPK = 8;
+// ACE dispatch deduplicates experts by rank, so one token contributes at most
+// one aggregate row per NVLink peer to the unpermute kernel.
+constexpr uint64_t MAX_ACE_NUM_RANK_ROWS = NUM_MAX_NVL_PEERS;
+constexpr uint64_t DEFAULT_ACE_NUM_SCALES = DEFAULT_ACE_HIDDEN_SIZE / 128;
+constexpr uint64_t NUM_COMBINE_INPUT_BYTES_PER_ZCOPY_BUFFER  = 8 * DEFAULT_ACE_TOKEN_NUM * 16384;
+constexpr uint64_t NUM_DISPATCH_INPUT_BYTES_PER_ZCOPY_BUFFER = 8 * DEFAULT_ACE_TOKEN_NUM * 16384;
 constexpr uint32_t MAX_ACE_BUFFER = 4;
 
 

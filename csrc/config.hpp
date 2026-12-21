@@ -227,7 +227,7 @@ struct IntranodeDispatchLayout {
     size_t total_bytes = 0;
     IntranodeDispatchAceBuffer buffer;
 
-    IntranodeDispatchLayout(void* ace_buffer, int num_tokens, int hidden, int num_topk, int num_scales, bool with_topk, bool use_fp8) {
+    IntranodeDispatchLayout(void* ace_buffer, size_t num_tokens, size_t hidden, size_t num_topk, size_t num_scales, bool with_topk, bool use_fp8) {
         size_t num_bytes_x = 0;
         size_t num_bytes_x_scales = 0;
         size_t num_bytes_topk_idx = 0;
@@ -273,7 +273,7 @@ struct IntranodeCombineLayout {
     size_t num_bytes_x = 0;
     size_t num_bytes_topk_weights = 0;
 
-    IntranodeCombineLayout(int num_tokens, int hidden, int num_topk, bool with_topk) {
+    IntranodeCombineLayout(size_t num_tokens, size_t hidden, size_t num_topk, bool with_topk) {
         num_bytes_x = num_tokens * num_topk * hidden * torch::elementSize(torch::kBFloat16);
         total_bytes += num_bytes_x;
 

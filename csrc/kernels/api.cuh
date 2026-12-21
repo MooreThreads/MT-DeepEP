@@ -432,6 +432,7 @@ void moe_unpermute_mask_kernel_launch(
     void* out_topk_weights,
     int num_tokens, 
     int num_experts, 
+    int num_ranks,
     int hidden_size,
     int num_topk,
     musaStream_t stream,
