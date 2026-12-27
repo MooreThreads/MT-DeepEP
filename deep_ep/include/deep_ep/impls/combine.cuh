@@ -21,8 +21,21 @@ __device__ __forceinline__ void copy_bytes_warp(
         auto* dst_vec = reinterpret_cast<uint4*>(dst);
         const auto* src_vec = reinterpret_cast<const uint4*>(src);
         const int64_t num_vec = num_bytes / 16;
-        for (int64_t i = lane_idx; i < num_vec; i += 32)
-            dst_vec[i] = src_vec[i];
+        const int64_t full_unroll = (num_vec / 128) * 128;
+        for (int64_t base = 0; base < full_unroll; base += 128) {
+            const uint4 v0 = src_vec[base + lane_idx];
+            const uint4 v1 = src_vec[base + 32 + lane_idx];
+            const uint4 v2 = src_vec[base + 64 + lane_idx];
+            const uint4 v3 = src_vec[base + 96 + lane_idx];
+            dst_vec[base + lane_idx] = v0;
+            dst_vec[base + 32 + lane_idx] = v1;
+            dst_vec[base + 64 + lane_idx] = v2;
+            dst_vec[base + 96 + lane_idx] = v3;
+        }
+        for (int64_t base = full_unroll; base < num_vec; base += 32) {
+            if (base + lane_idx < num_vec)
+                dst_vec[base + lane_idx] = src_vec[base + lane_idx];
+        }
         for (int64_t i = num_vec * 16 + lane_idx; i < num_bytes; i += 32)
             dst[i] = src[i];
     } else {
@@ -303,10 +316,17 @@ combine_impl(nv_bfloat16* x,
                       kNumSMs, kNumThreads, kNumQPs, kNumTimeoutCycles, comm::kCombineTag0, false, false, true>(
         gin, workspace_layout, 0, rank_idx, sm_idx, thread_idx);
 
-    // Do TMA writes into the remote buffers
-    int num_tokens_per_warp = math::ceil_div(num_reduced_tokens, kNumSMs * kNumWarps);
-    const int token_start_idx = num_tokens_per_warp * global_warp_idx;
-    const int token_end_idx = min(token_start_idx + num_tokens_per_warp, num_reduced_tokens);
+    // Optional SMEM staging for local reduction burst write on MUSA NVLink
+    constexpr bool kUseLocalReduceStage = kIsScaleupNVLink and kUseExpandedLayout and kAllowMultipleReduction and
+        (kNumHiddenBytes % 512 == 0);
+    constexpr int kStageChunkBytes = 2048;
+    __shared__ __align__(256) uint8_t s_push_stage[kUseLocalReduceStage ? kNumWarps * kStageChunkBytes : 1];
+    const int raw_warp_idx = ptx::get_warp_idx();
+
+    // Balanced token partitioning across all warps
+    constexpr int kTotalWarps = kNumSMs * kNumWarps;
+    const int token_start_idx = static_cast<int>((static_cast<int64_t>(global_warp_idx) * num_reduced_tokens) / kTotalWarps);
+    const int token_end_idx = static_cast<int>((static_cast<int64_t>(global_warp_idx + 1) * num_reduced_tokens) / kTotalWarps);
     for (int i = token_start_idx; i < token_end_idx; ++ i) {
         // The master slot index during dispatch
         constexpr int kMetadataStride = 2 + kNumTopk;
@@ -370,20 +390,80 @@ combine_impl(nv_bfloat16* x,
                     return ptx::exchange(stored_topk_slot_idx, idx);
                 }
             );
+            const int num_local_slots = __popc(reduce_valid_mask);
 
-            // Reduce into shared memory
-            constexpr int kUnrollFactor = get_max_unroll_factor<kHiddenVec, 4>();
-            combine_reduce<kHiddenVec, kUnrollFactor, math::constexpr_ceil_div(kNumTopk, kNumRanks)>(
-                lane_idx, topk_slot_idx, static_cast<combine_vec_t*>(master_token_buffer.get_hidden_ptr()),
-                /* Get source base */ [=](const int& slot_idx) {
-                    return math::advance_ptr<combine_vec_t>(
-                        x, slot_idx * static_cast<int64_t>(kNumHiddenBytes));
-                },
-                /* Wait buffer release */ [=]() {
+            if constexpr (kUseLocalReduceStage) {
+                // Reduce in chunks into local SMEM (zero register spills), then burst-push to remote peer
+                auto* staged = s_push_stage + raw_warp_idx * kStageChunkBytes;
+                auto* remote_dst = reinterpret_cast<uint8_t*>(master_token_buffer.get_hidden_ptr());
+                for (int off = 0; off < kNumHiddenBytes; off += kStageChunkBytes) {
+                    const int bytes = (kNumHiddenBytes - off) < kStageChunkBytes ? (kNumHiddenBytes - off) : kStageChunkBytes;
+                    const int chunk_vecs = bytes / static_cast<int>(sizeof(uint4));
+                    auto* staged_vec = reinterpret_cast<uint4*>(staged);
+                    for (int v_base = 0; v_base < chunk_vecs; v_base += 128) {
+                        const int rem_groups = (chunk_vecs - v_base) / 32;
+                        if (rem_groups >= 4) {
+                            float2 acc[16] = {};
+                            for (int s = 0; s < num_local_slots; ++s) {
+                                const auto* src_vec = reinterpret_cast<const uint4*>(
+                                    math::advance_ptr(x, static_cast<int64_t>(topk_slot_idx[s]) * kNumHiddenBytes + off));
+                                uint4 vals[4];
+                                #pragma unroll
+                                for (int j = 0; j < 4; ++j)
+                                    vals[j] = src_vec[v_base + j * 32 + lane_idx];
+                                const auto* bf2 = reinterpret_cast<const nv_bfloat162*>(vals);
+                                #pragma unroll
+                                for (int j = 0; j < 16; ++j)
+                                    ptx::accumulate(acc[j], bf2[j]);
+                            }
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                uint4 out_v;
+                                auto* bf2 = reinterpret_cast<nv_bfloat162*>(&out_v);
+                                #pragma unroll
+                                for (int l = 0; l < 4; ++l)
+                                    bf2[l] = __float22bfloat162_rn(acc[j * 4 + l]);
+                                staged_vec[v_base + j * 32 + lane_idx] = out_v;
+                            }
+                        } else {
+                            for (int g = 0; g < rem_groups; ++g) {
+                                float2 acc[4] = {};
+                                for (int s = 0; s < num_local_slots; ++s) {
+                                    const auto* src_vec = reinterpret_cast<const uint4*>(
+                                        math::advance_ptr(x, static_cast<int64_t>(topk_slot_idx[s]) * kNumHiddenBytes + off));
+                                    const uint4 val = src_vec[v_base + g * 32 + lane_idx];
+                                    const auto* bf2 = reinterpret_cast<const nv_bfloat162*>(&val);
+                                    #pragma unroll
+                                    for (int l = 0; l < 4; ++l)
+                                        ptx::accumulate(acc[l], bf2[l]);
+                                }
+                                uint4 out_v;
+                                auto* bf2 = reinterpret_cast<nv_bfloat162*>(&out_v);
+                                #pragma unroll
+                                for (int l = 0; l < 4; ++l)
+                                    bf2[l] = __float22bfloat162_rn(acc[l]);
+                                staged_vec[v_base + g * 32 + lane_idx] = out_v;
+                            }
+                        }
+                    }
+                    __syncwarp();
+                    ep_mod_native_combine_detail::copy_bytes_warp(remote_dst + off, staged, bytes, lane_idx);
                     __syncwarp();
                 }
-            );
-            __syncwarp();
+            } else {
+                constexpr int kUnrollFactor = get_max_unroll_factor<kHiddenVec, 4>();
+                combine_reduce<kHiddenVec, kUnrollFactor, math::constexpr_ceil_div(kNumTopk, kNumRanks)>(
+                    lane_idx, topk_slot_idx, static_cast<combine_vec_t*>(master_token_buffer.get_hidden_ptr()),
+                    /* Get source base */ [=](const int& slot_idx) {
+                        return math::advance_ptr<combine_vec_t>(
+                            x, slot_idx * static_cast<int64_t>(kNumHiddenBytes));
+                    },
+                    /* Wait buffer release */ [=]() {
+                        __syncwarp();
+                    }
+                );
+                __syncwarp();
+            }
         } else {
             // No local reduction, send all data (expanded send)
 

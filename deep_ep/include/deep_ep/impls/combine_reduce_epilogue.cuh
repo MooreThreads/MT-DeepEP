@@ -209,16 +209,19 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
         using combine_vec_t = typename CombineVecTraits<kHidden * sizeof(nv_bfloat16)>::vec_t;
         constexpr int kHiddenVec = kHidden * sizeof(nv_bfloat16) / sizeof(combine_vec_t);
         constexpr int kUnrollFactor = get_max_unroll_factor<kHiddenVec, 4>();
-        combine_reduce<kHiddenVec, kUnrollFactor, kNumTokensInLayout>(
+        const auto get_src_fn = [=](const int& slot_idx) {
+            return static_cast<combine_vec_t*>(
+                comm_buffer.get_rank_buffer(slot_idx).get_token_buffer(token_idx).get_base_ptr());
+        };
+        const auto wait_buf_fn = [=]() {
+            __syncwarp();
+        };
+        combine_reduce<kHiddenVec, kUnrollFactor, kNumTokensInLayout, kNumTokensInLayout,
+                       combine_vec_t, decltype(get_src_fn), decltype(wait_buf_fn), true>(
             lane_idx, topk_slot_idx,
             static_cast<combine_vec_t*>(output_buffer.get_token_buffer(token_idx).get_base_ptr()),
-            /* Get source base */ [=](const int& slot_idx) {
-                return static_cast<combine_vec_t*>(
-                    comm_buffer.get_rank_buffer(slot_idx).get_token_buffer(token_idx).get_base_ptr());
-            },
-            /* Wait buffer release */ [=]() {
-                __syncwarp();
-            },
+            get_src_fn,
+            wait_buf_fn,
             /* Bias 0 */ bias_0 == nullptr ?
                 nullptr : static_cast<combine_vec_t*>(bias_0_buffer.get_token_buffer(token_idx).get_base_ptr()),
             /* Bias 1 */ bias_1 == nullptr ?

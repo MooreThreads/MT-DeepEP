@@ -53,7 +53,8 @@ void compute_topk_slots(int (&topk_slot_idx)[kNumValidTopk], uint32_t mask,
 }
 
 template <int kHiddenVec, int kUnrollFactor, int kNumExpectedTopk, int kNumValidTopk,
-          typename vec_t, typename get_src_buffer_ptr_func_t, typename wait_buffer_func_t>
+          typename vec_t, typename get_src_buffer_ptr_func_t, typename wait_buffer_func_t,
+          bool kUseStreamingStore = false>
 __device__ __forceinline__
 void combine_reduce(const int& lane_idx, int (&topk_slot_idx)[kNumValidTopk],
                     vec_t* dst_buffer_ptr,
@@ -187,7 +188,7 @@ void combine_reduce(const int& lane_idx, int (&topk_slot_idx)[kNumValidTopk],
 
             // Reduce
             const auto bf162_view = reinterpret_cast<nv_bfloat162*>(values);
-
+            #pragma unroll
             for (int j = 0; j < kUnrollFactor * kNumElemsPerVec / 2; ++ j)
                 ptx::accumulate(reduced[j], bf162_view[j]);
         };
@@ -214,7 +215,7 @@ void combine_reduce(const int& lane_idx, int (&topk_slot_idx)[kNumValidTopk],
 
             // Reduce
             const auto bf162_view = reinterpret_cast<nv_bfloat162*>(values);
-
+            #pragma unroll
             for (int j = 0; j < kUnrollFactor * kNumElemsPerVec / 2; ++ j)
                 ptx::accumulate(reduced[j], bf162_view[j]);
         }
@@ -223,7 +224,7 @@ void combine_reduce(const int& lane_idx, int (&topk_slot_idx)[kNumValidTopk],
         if (i == 0)
             wait_buffer_func();
 
-        // Cast into shared memory
+        // Cast and store
         #pragma unroll
         for (int j = 0; j < kUnrollFactor; ++ j) {
             vec_t casted_value;
@@ -231,7 +232,13 @@ void combine_reduce(const int& lane_idx, int (&topk_slot_idx)[kNumValidTopk],
             #pragma unroll
             for (int l = 0; l < kNumElemsPerVec / 2; ++ l)
                 bf162_view[l] = __float22bfloat162_rn(reduced[j * (kNumElemsPerVec / 2) + l]);
-            dst_buffer_ptr[i * (kUnrollFactor * 32) + j * 32 + lane_idx] = casted_value;
+            auto* dst_elem = dst_buffer_ptr + (i * (kUnrollFactor * 32) + j * 32 + lane_idx);
+            if constexpr (kUseStreamingStore and sizeof(vec_t) == sizeof(uint4)) {
+                __lsu_st_cache_hint(reinterpret_cast<uint4*>(dst_elem),
+                                    *reinterpret_cast<const uint4*>(&casted_value), 4, 2, 1, 1);
+            } else {
+                *dst_elem = casted_value;
+            }
         }
     }
 #endif

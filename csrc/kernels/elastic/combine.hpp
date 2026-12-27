@@ -146,6 +146,11 @@ static void* launch_combine(void* x,
         EP_HOST_ASSERT(num_warps * token_layout.get_num_bytes<true>() <= num_smem_bytes and
                        "Invalid combine SM count, please try to match your dispatch config");
     }
+#if defined(MUSART_VERSION)
+    else if (is_scaleup_nvlink) {
+        num_warps = 16;
+    }
+#endif
 
     // Generate, build and launch
     const auto num_threads = num_warps * 32;
@@ -263,7 +268,12 @@ static void launch_combine_reduce_epilogue(void* combined_x,
     // Maximize shared memory utilization
     // Too many warps may cause performance degrade, so we limit into 1024
     const auto token_layout = layout::TokenLayout(hidden * sizeof(nv_bfloat16), 0, 0, false);
-    const auto num_warps = std::min<int>(num_smem_bytes / token_layout.get_num_bytes<false>(), 32);
+    auto num_warps = std::min<int>(num_smem_bytes / token_layout.get_num_bytes<false>(), 32);
+#if defined(MUSART_VERSION)
+    if (num_scaleout_ranks == 1) {
+        num_warps = 16;
+    }
+#endif
     const auto num_threads = num_warps * 32;
 
     // Generate, build and launch
