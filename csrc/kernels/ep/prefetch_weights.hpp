@@ -27,13 +27,20 @@ static void launch_lb_prefetch_weights(const comm::Context& context,
                                        const int& num_sms,
                                        const at::cuda::CUDAStream& stream) {
     // Each warp owns one fixed-size chunk buffer and handles both its load and store
+    constexpr int num_smem_layout_bytes = sizeof(layout::EPLBSharedMemoryLayout);
+#if defined(MUSART_VERSION)
+    constexpr int num_chunk_bytes = 24 * 1024;
+    constexpr int num_warps = 32;
+    constexpr int num_smem_bytes = num_smem_layout_bytes + num_warps * sizeof(int);
+    EP_HOST_ASSERT(num_smem_bytes <= jit->device.get_num_smem_bytes());
+#else
     constexpr int num_chunk_bytes = 12 * 1024;
     constexpr int num_bytes_per_warp = num_chunk_bytes + sizeof(ptx::mbarrier);
     const int num_smem_bytes = jit->device.get_num_smem_bytes();
-    constexpr int num_smem_layout_bytes = sizeof(layout::EPLBSharedMemoryLayout);
     EP_HOST_ASSERT(num_smem_layout_bytes + num_bytes_per_warp <= num_smem_bytes);
     const int num_warps = (num_smem_bytes - num_smem_layout_bytes) / num_bytes_per_warp;
     EP_HOST_ASSERT(num_warps <= 32);
+#endif
     const int num_threads = num_warps * 32;
 
     // Compile

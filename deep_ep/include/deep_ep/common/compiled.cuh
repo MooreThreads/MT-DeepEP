@@ -28,6 +28,13 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#if defined(__MUSACC__)
+#define USE_MUSA 1
+#ifndef EP_HYBRID_MUSA_TME
+#define EP_HYBRID_MUSA_TME 1
+#endif
+#endif
+
 #include <cuda_fp8.h>
 
 // Compatibility: 256 bits LD/ST instructions

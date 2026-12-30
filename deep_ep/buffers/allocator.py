@@ -27,7 +27,7 @@ class BufferAllocator:
 
     def materialize(self, storage: torch.Tensor) -> None:
         assert not self.materialized, 'An allocation plan can only be materialized once'
-        assert storage.is_cuda and storage.is_contiguous() and storage.dtype == torch.uint8
+        assert storage.is_musa and storage.is_contiguous() and storage.dtype == torch.uint8
         assert storage.numel() == self.num_bytes
 
         for tensor, offset in self.allocations:

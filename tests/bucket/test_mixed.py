@@ -113,7 +113,7 @@ def make_inputs(arenas: List[torch.Tensor], group: dist.ProcessGroup, op: str, d
         if op == 'all_gather':
             payload = payload.view(group.size(), -1)[group.rank()]
         if exact:
-            template = torch.randint(0 if dtype == torch.uint8 else -2, 3, payload.shape, dtype=torch.int32, device='cuda').to(dtype)
+            template = torch.randint(0 if dtype == torch.uint8 else -2, 3, payload.shape, dtype=torch.int32, device='musa').to(dtype)
         else:
             template = torch.randn_like(payload)
         inputs.append(payload)
@@ -131,17 +131,17 @@ def nccl_reference(op: str, inputs: List[torch.Tensor], group: dist.ProcessGroup
             dist.all_reduce(dst, group=group)
             dst.mul_(scale)
         elif op == 'reduce_scatter':
-            dst = torch.empty(src.numel() // group.size(), dtype=src.dtype, device='cuda')
-            dist.reduce_scatter_single(dst, src.view(-1), group=group)
+            dst = torch.empty(src.numel() // group.size(), dtype=src.dtype, device='musa')
+            getattr(dist, 'reduce_scatter_single', dist.reduce_scatter_tensor)(dst, src.view(-1), group=group)
             dst.mul_(scale)
         else:
-            dst = torch.empty(src.numel() * group.size(), dtype=src.dtype, device='cuda')
-            dist.all_gather_single(dst, src.view(-1), group=group)
+            dst = torch.empty(src.numel() * group.size(), dtype=src.dtype, device='musa')
+            getattr(dist, 'all_gather_single', dist.all_gather_into_tensor)(dst, src.view(-1), group=group)
         outputs.append(dst)
     return outputs
 
 
-def verify(pending: List[Tuple[str, torch.cuda.Event, List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], bool]]) -> None:
+def verify(pending: List[Tuple[str, torch.musa.Event, List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], bool]]) -> None:
     for case, done, snapshots, references, guards, exact in pending:
         try:
             done.synchronize()
@@ -164,14 +164,14 @@ def run_round(round_idx: int, groups: List[dist.ProcessGroup], physicals: List[T
     explicit = round_idx % DESTRUCTION_PERIOD == 0 # Alternate destruction modes
     use_session = round_idx % SESSION_PERIOD == SESSION_PERIOD - 1 # Every third round uses session staging
 
-    streams = [torch.cuda.default_stream(), torch.cuda.Stream(), torch.cuda.Stream(priority=-1), torch.cuda.Stream()]
+    streams = [torch.musa.default_stream(), torch.musa.Stream(), torch.musa.Stream(priority=-1), torch.musa.Stream()]
     constructor = stream_rng.choice(streams)
-    constructor.wait_stream(torch.cuda.current_stream())
+    constructor.wait_stream(torch.musa.current_stream())
 
     # Reserve guarded arenas plus similarly sized headroom for session staging
     total = 2 * sum(align(size + GUARD_BYTES, alignment) for size in sizes) + args.num_buckets * alignment
     arenas = []
-    with torch.cuda.stream(constructor):
+    with torch.musa.stream(constructor):
         buffer = deep_ep.BucketBuffer(groups, align(total, alignment), explicitly_destroy=explicit)
         offset = 0
         for size in sizes:
@@ -179,9 +179,9 @@ def run_round(round_idx: int, groups: List[dist.ProcessGroup], physicals: List[T
             arena.fill_(GUARD_VALUE)
             arenas.append(arena)
             offset += align(size + GUARD_BYTES, alignment)
-        ready = torch.cuda.Event()
+        ready = torch.musa.Event()
         ready.record()
-    torch.cuda.current_stream().wait_event(ready)
+    torch.musa.current_stream().wait_event(ready)
 
     if rank == 0:
         print(f' > Round {round_idx + 1}/{args.num_rounds}', flush=True)
@@ -221,31 +221,31 @@ def run_round(round_idx: int, groups: List[dist.ProcessGroup], physicals: List[T
             print(f'  > Case {step + 1}/{args.num_tests}: {case_details}', flush=True)
 
         references = nccl_reference(op, templates, group, scale)
-        inputs_ready = torch.cuda.Event()
+        inputs_ready = torch.musa.Event()
         inputs_ready.record()
 
         # Order previous consumption -> input writes -> launch, even when streams differ
-        with torch.cuda.stream(producer):
+        with torch.musa.stream(producer):
             producer.wait_event(ready)
             producer.wait_event(inputs_ready)
-            torch.cuda._sleep(stream_rng.randrange(SLEEP_CYCLES))
+            torch.musa._sleep(stream_rng.randrange(SLEEP_CYCLES))
             for tensor, template in zip(inputs, templates, strict=True):
                 tensor.copy_(template)
-            produced = torch.cuda.Event()
+            produced = torch.musa.Event()
             produced.record()
         launch.wait_event(produced)
 
         sources = inputs[0] if packed else inputs
         session = buffer.session() if use_session else contextlib.nullcontext()
         with session:
-            with torch.cuda.stream(launch):
+            with torch.musa.stream(launch):
                 if op == 'all_reduce':
                     handle = buffer.all_reduce(sources, group=group, num_sms=num_sms, scale=scale)
                 elif op in ('reduce_scatter', 'rs_ag'):
                     handle = buffer.reduce_scatter(sources, group=group, num_sms=num_sms, scale=scale, comm_precision=precision)
                 elif op == 'all_gather':
                     if use_session:
-                        targets = [torch.empty(t.numel() * group.size(), dtype=t.dtype, device='cuda') for t in inputs]
+                        targets = [torch.empty(t.numel() * group.size(), dtype=t.dtype, device='musa') for t in inputs]
                         handle = buffer.all_gather(sources, dsts=targets[0] if packed else targets, group=group, num_sms=0)
                     elif external_input:
                         external = [t.clone() for t in inputs]
@@ -265,7 +265,7 @@ def run_round(round_idx: int, groups: List[dist.ProcessGroup], physicals: List[T
                     handle = buffer.all_gather(shards, dsts=sources if use_session else None, group=group)
             handles.append(handle)
 
-            with torch.cuda.stream(consumer):
+            with torch.musa.stream(consumer):
                 # Alternate retaining and releasing the event after enqueueing the consumer wait
                 result = handle.current_stream_wait(release_handle=bool(step % HANDLE_RELEASE_PERIOD))
                 results = [result] if packed else result
@@ -283,10 +283,10 @@ def run_round(round_idx: int, groups: List[dist.ProcessGroup], physicals: List[T
                 # Snapshot immediately after wait so deferred CPU checks cannot hide missing dependencies
                 snapshots = [tensor.clone() for tensor in results]
                 guards = [guard.clone() for guard in guard_views]
-                ready = torch.cuda.Event()
+                ready = torch.musa.Event()
                 ready.record()
 
-        torch.cuda.current_stream().wait_event(ready)
+        torch.musa.current_stream().wait_event(ready)
         pending.append((case, ready, snapshots, references, guards, exact))
         # Validate snapshots in batches and leave the final batch for teardown
         if (step + 1) % VERIFY_PERIOD == 0 and step + 1 < args.num_tests:
@@ -294,12 +294,12 @@ def run_round(round_idx: int, groups: List[dist.ProcessGroup], physicals: List[T
             handles.clear()
         # Periodically vary barrier synchronization and sequencing
         if step % BARRIER_PERIOD == BARRIER_PERIOD - 1:
-            with torch.cuda.stream(consumer):
+            with torch.musa.stream(consumer):
                 buffer.barrier(group=group, wait_comm_stream=True,
                                with_cpu_sync=step % BARRIER_VARIANT_PERIOD == 0,
                                sequential=bool(step % BARRIER_VARIANT_PERIOD))
                 ready.record()
-            torch.cuda.current_stream().wait_event(ready)
+            torch.musa.current_stream().wait_event(ready)
 
     # Keep the last snapshots pending across destruction with all dependencies recorded
     handles.clear()
@@ -318,7 +318,7 @@ def run_round(round_idx: int, groups: List[dist.ProcessGroup], physicals: List[T
 def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace) -> None:
     rank, _, world = init_dist(local_rank, num_local_ranks, args.seed)
     physical = deep_ep.comm.get_physical_domain_size(world)
-    max_sms = torch.cuda.get_device_properties('cuda').multi_processor_count
+    max_sms = torch.musa.get_device_properties('musa').multi_processor_count
     assert all(sm is None or sm <= max_sms for sm in args.num_sms), 'Requested SM count exceeds the device limit'
     dist_print(f'Config:\n'
                f' > Ranks: {physical[0]} x {physical[1]}\n'
@@ -337,7 +337,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace) -> Non
         deep_ep.comm.destroy_all_managed_nccl_comm()
         for group in reversed(groups[1:]):
             dist.destroy_process_group(group)
-        torch.cuda.empty_cache()
+        torch.musa.empty_cache()
     dist_print(f' > Correctness check passed: {args.num_rounds * args.num_tests} cases per rank', once_in_node=True)
     deep_ep.comm.destroy_all_managed_nccl_comm()
     dist.destroy_process_group(world)

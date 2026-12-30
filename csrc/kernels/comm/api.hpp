@@ -31,6 +31,10 @@ std::tuple<int, int> get_gin_min_stride(const int64_t& nccl_comm);
 class Context {
     void* raw_window_ptr;
     std::shared_ptr<symmetric::SymmetricMemory> symmetric_memory;
+#if defined(MUSART_VERSION)
+    std::shared_ptr<symmetric::SymmetricMemory> storage_symmetric_memory;
+    ncclWindow_t storage_mixed_window = nullptr;
+#endif
     bool finalized = false;
 
 public:
@@ -61,6 +65,10 @@ public:
     void* local_rdma_storage_ptr = nullptr;
     std::vector<ncclWindow_t> rdma_storage_windows;
     ncclWindow_t* rdma_storage_windows_gpu = nullptr;
+    void** rdma_storage_lsa_ptrs_gpu = nullptr;
+#if defined(MUSART_VERSION)
+    int64_t rdma_storage_base_offset = 0;
+#endif
 
     Context(const int64_t& nccl_comm, const symmetric::shared_comm_t& shared_comm,
             const int& num_ranks, const int& rank_idx,

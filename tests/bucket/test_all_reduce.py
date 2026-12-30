@@ -11,7 +11,7 @@ import torch.distributed as dist
 
 import deep_ep
 from deep_ep.utils.envs import dist_print, init_dist
-from deep_ep.utils.testing import bench_kineto, parse_num_bytes
+from deep_ep.utils.testing import bench, bench_kineto, parse_num_bytes
 from deep_ep.utils.math import calc_diff
 
 
@@ -68,19 +68,24 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace) -> Non
 
     nccl_t = bench_kineto(
         lambda: dist.all_reduce(nccl_input, group=group),
-        kernel_names='ncclDevKernel_AllReduce',
+        kernel_names='mcclDevKernel_AllReduce' if perf_src.device.type == 'musa' else 'ncclDevKernel_AllReduce',
         num_tests=args.num_tests,
         barrier_comm_profiling=True,
         barrier=buffer.barrier)
 
     # Perf ours
     dist_print('Performance:', once_in_node=True)
-    t = bench_kineto(
-        lambda: buffer.all_reduce(perf_src, num_sms=num_sms).wait(),
-        kernel_names='all_reduce',
-        num_tests=args.num_tests,
-        barrier_comm_profiling=True,
-        barrier=buffer.barrier)
+    if perf_src.device.type == 'musa' and num_nvl_ranks > 1:
+        t, _, _ = bench(
+            lambda: buffer.all_reduce(perf_src, num_sms=num_sms).wait(),
+            num_tests=args.num_tests)
+    else:
+        t = bench_kineto(
+            lambda: buffer.all_reduce(perf_src, num_sms=num_sms).wait(),
+            kernel_names='all_reduce',
+            num_tests=args.num_tests,
+            barrier_comm_profiling=True,
+            barrier=buffer.barrier)
     dist_print(
         f' > Perf ({num_sms=}): '
         f'{t * 1e6:7.1f} us | '

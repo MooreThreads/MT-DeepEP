@@ -14,7 +14,7 @@ from deep_ep.utils.gate import get_unbalanced_scores
 from deep_ep.utils.envs import init_dist, init_seed, dist_print
 from deep_ep.utils.refs import dispatch as ref_dispatch
 from deep_ep.utils.refs import combine as ref_combine
-from deep_ep.utils.refs import generate_pre_combine_data, ordered_accumulate
+from deep_ep.utils.refs import generate_pre_combine_data, ordered_accumulate, index_rows, equal_values
 from deep_ep.utils.testing import bench_kineto
 
 
@@ -48,10 +48,10 @@ def fold_expanded(expanded: Union[Tuple[torch.Tensor], torch.Tensor],
     if not isinstance(expanded, torch.Tensor):
         return tuple(fold_expanded(t, indices, valid_mask) for t in expanded)
 
-    gathered = expanded[indices]
+    gathered = index_rows(expanded, indices)
     first_valid_idx = valid_mask.to(torch.int).argmax(dim=1)
-    folded = gathered[torch.arange(gathered.shape[0], device='cuda'), first_valid_idx]
-    result = (gathered == folded.unsqueeze(1)).all(dim=-1)
+    folded = index_rows(gathered, (torch.arange(gathered.shape[0], device='musa'), first_valid_idx))
+    result = equal_values(gathered, folded.unsqueeze(1)).all(dim=-1)
     result = result | (~valid_mask)
     assert result.all()
     return folded
@@ -93,11 +93,11 @@ def test_dispatch_combine(buffer: deep_ep.EPBuffer, args: argparse.Namespace):
 
         # Random data
         # TODO: support top-k groups
-        x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device='cuda')
+        x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device='musa')
         x = per_token_cast_to_fp8(x) if use_fp8_dispatch else x
-        bias = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device='cuda') if num_bias == 1 else None
+        bias = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device='musa') if num_bias == 1 else None
         if num_bias == 2:
-            bias = tuple(torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device='cuda') for _ in range(num_bias))
+            bias = tuple(torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device='musa') for _ in range(num_bias))
             assert len(bias) == 2   # To prevent linter warning
 
         def get_recv_x_bf16(recv_x) -> torch.Tensor:
@@ -125,7 +125,7 @@ def test_dispatch_combine(buffer: deep_ep.EPBuffer, args: argparse.Namespace):
                 reduced_combine_recipe = (False, False)
                 combine_recipe = (True, False)
             ref_y = generate_pre_combine_data(
-                dist.get_rank() * num_max_tokens_per_rank + torch.arange(num_tokens, device='cuda'),
+                dist.get_rank() * num_max_tokens_per_rank + torch.arange(num_tokens, device='musa'),
                 num_max_tokens_per_rank, num_topk, hidden)
             ref_y[topk_idx == -1] = 0
             ref_reduced_combined_y = ref_combine(
@@ -140,7 +140,7 @@ def test_dispatch_combine(buffer: deep_ep.EPBuffer, args: argparse.Namespace):
                 num_experts, bias,
                 *combine_recipe
             )  # Reduce within rank, then globally, for non-expand combine mode
-            torch.cuda.synchronize()
+            torch.musa.synchronize()
 
         # Do dispatch
         dispatch_args = dict(
@@ -193,7 +193,7 @@ def test_dispatch_combine(buffer: deep_ep.EPBuffer, args: argparse.Namespace):
         local_y = generate_pre_combine_data(src_token_global_idx, num_max_tokens_per_rank, num_topk, hidden)  # [num_recv_tokens, topk, hidden]
         local_y[recv_topk_idx[:num_recv_tokens] == -1] = 0
         local_reduced_y = ordered_accumulate(local_y)
-        input_for_combine = torch.empty_like(recv_x_bf16, dtype=torch.bfloat16, device='cuda')
+        input_for_combine = torch.empty_like(recv_x_bf16, dtype=torch.bfloat16, device='musa')
         input_for_combine[:num_recv_tokens] = local_reduced_y
 
         expanded_src_token_global_idx = expanded_handle.recv_src_metadata[:num_recv_tokens, 0]
@@ -203,7 +203,7 @@ def test_dispatch_combine(buffer: deep_ep.EPBuffer, args: argparse.Namespace):
                 f'{ref_recv_src_token_idx=}, {sorted_expanded_src_token_global_idx=}'
         local_y_expand = generate_pre_combine_data(expanded_src_token_global_idx, num_max_tokens_per_rank, num_topk, hidden)  # [num_recv_tokens, topk, hidden]
         # We put an extra row to conveniently handle the -1 index
-        input_for_expand_combine = torch.empty((expanded_recv_x_bf16.shape[0] + 1, hidden), dtype=torch.bfloat16, device='cuda')
+        input_for_expand_combine = torch.empty((expanded_recv_x_bf16.shape[0] + 1, hidden), dtype=torch.bfloat16, device='musa')
         input_for_expand_combine[expanded_handle.recv_src_metadata[:num_recv_tokens, 2:].flatten()] = local_y_expand.view(-1, hidden)
         input_for_expand_combine = input_for_expand_combine[:-1, ...]
 
@@ -254,7 +254,7 @@ def test_dispatch_combine(buffer: deep_ep.EPBuffer, args: argparse.Namespace):
             # Synchronize
             # To prevent later dispatch's results to affect other ranks' previous correctness tests
             # Another way to do this is, update the previous event
-            torch.cuda.synchronize()
+            torch.musa.synchronize()
 
             # Test dispatch performance
             num_bytes_per_dispatch_token = safe_div(count_bytes(recv_x, recv_topk_idx, recv_topk_weights), recv_topk_idx.size(0))
@@ -411,7 +411,7 @@ def test_dispatch_combine(buffer: deep_ep.EPBuffer, args: argparse.Namespace):
                     assert torch.equal(expanded_recv_topk_weights, expanded_recv_topk_weights_twice)  # Only check for `topk_weight` if `expert_alignment == 1`, since its padding isn't initialized
 
             # Test cumulative stats counter
-            cumulative_local_expert_recv_stats = torch.zeros((num_local_experts, ), dtype=torch.int, device='cuda')
+            cumulative_local_expert_recv_stats = torch.zeros((num_local_experts, ), dtype=torch.int, device='musa')
             dispatch_args['cumulative_local_expert_recv_stats'] = cumulative_local_expert_recv_stats
             launch(buffer, 'dispatch', with_previous_event, async_with_compute_stream, args.defer_epilogue, dispatch_args)
 
@@ -440,7 +440,8 @@ def test_dispatch_combine(buffer: deep_ep.EPBuffer, args: argparse.Namespace):
 
             # Cached checks
             if use_fp8_dispatch:
-                assert torch.equal(recv_x[0], cached_recv_x[0])
+                assert recv_x[0].shape == cached_recv_x[0].shape
+                assert equal_values(recv_x[0], cached_recv_x[0]).all()
                 assert torch.equal(recv_x[1], cached_recv_x[1])
             else:
                 assert torch.equal(recv_x, cached_recv_x)
@@ -500,11 +501,12 @@ def test_dispatch_combine(buffer: deep_ep.EPBuffer, args: argparse.Namespace):
                     ref_mask = ref_recv_topk_idx[rank_start_idx:rank_end_idx] < 0
                     for ref_t, t, do_mask in check_list:
                         ref_t = ref_t[rank_start_idx:rank_end_idx]
-                        t = t[sorted_indices]
+                        t = index_rows(t, sorted_indices)
                         if do_mask:
                             ref_t = ref_t.masked_fill(ref_mask, 0)
                             t = t.masked_fill(ref_mask, 0)
-                        assert torch.equal(ref_t, t), f'{ref_t=}, {t=}'
+                        assert ref_t.shape == t.shape
+                        assert equal_values(ref_t, t).all(), f'{ref_t=}, {t=}'
 
             # Combined data should also be bitwise-identical
             assert torch.equal(combined_x, ref_combined_y), \

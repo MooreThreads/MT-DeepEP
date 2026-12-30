@@ -44,9 +44,13 @@ static void launch_reduce_scatter(
         constexpr int kNumReduceWarps = 2;
         constexpr int kNumSmemBytesPerReduceWarp = 64 * 1024;
         constexpr int kNumThreads = (kNumMultimemWarps + kNumIssueWarps + kNumReduceWarps) * 32;
+#if defined(MUSART_VERSION)
+        constexpr int kNumSmemBytes = 0;
+#else
         constexpr int kNumSmemBytes = kNumReduceWarps * kNumSmemBytesPerReduceWarp;
         EP_HOST_ASSERT(kNumSmemBytes + kNumReduceWarps * sizeof(uint64_t) <= jit->device.get_num_smem_bytes() and
                        "Hybrid reduce-scatter TMA buffers exceed the shared-memory limit");
+#endif
 
         // Compile
         const auto kernel = jit->compile("bucket_reduce_scatter", std::format(R"(

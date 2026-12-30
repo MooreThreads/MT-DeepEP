@@ -38,9 +38,14 @@ lb_prefetch_weights(const int* redundancy_mapping,
     // Shared memory
     extern __shared__ __align__(kNumTMAAlignmentBytes) int8_t smem[];
     auto& smem_layout = *reinterpret_cast<layout::EPLBSharedMemoryLayout*>(smem);
-    auto* tma_buffers = math::advance_ptr(smem, sizeof(smem_layout));
-    auto* tma_buffer = math::advance_ptr(tma_buffers, warp_idx * kNumChunkBytes);
-    auto* mbarrier = math::advance_ptr<ptx::mbarrier>(tma_buffers, kNumWarps * kNumChunkBytes) + warp_idx;
+    auto* task_scan_workspace = math::advance_ptr(smem, sizeof(smem_layout));
+#if USE_MUSA
+    constexpr int kTaskScanBytes = kNumWarps * sizeof(int);
+#else
+    constexpr int kTaskScanBytes = kNumWarps * kNumChunkBytes;
+    auto* tma_buffer = math::advance_ptr(task_scan_workspace, warp_idx * kNumChunkBytes);
+    auto* mbarrier = math::advance_ptr<ptx::mbarrier>(task_scan_workspace, kTaskScanBytes) + warp_idx;
+#endif
 
     // Communication
     const auto gin = comm::NCCLGin(nccl_dev_comm, nccl_window, 0);
@@ -48,13 +53,15 @@ lb_prefetch_weights(const int* redundancy_mapping,
 
     // Build tasks
     const int rank_idx = ncclTeamLsa(nccl_dev_comm).rank;
-    smem_layout.build_tasks<kNumRanks, kNumLocalExperts, kNumRedundantExperts, kNumThreads, kNumWarps * kNumChunkBytes>(
-        redundancy_mapping, rank_idx, thread_idx, tma_buffers);
+    smem_layout.build_tasks<kNumRanks, kNumLocalExperts, kNumRedundantExperts, kNumThreads, kTaskScanBytes>(
+        redundancy_mapping, rank_idx, thread_idx, task_scan_workspace);
 
     // Initialize barriers and chunk counter
     // NOTES: Initialize mbarriers after shared workspace reuse because they have a dedicated cache
     if (ptx::elect_one_sync()) {
+#if !USE_MUSA
         ptx::mbarrier_init_with_fence(mbarrier, 1);
+#endif
 
         // Cleanup task fetch
         if (sm_idx == 0 and warp_idx == 0)
@@ -68,6 +75,27 @@ lb_prefetch_weights(const int* redundancy_mapping,
         gin, workspace_layout.get_barrier_signals(), 0, rank_idx, sm_idx, thread_idx);
 
     // Prefetch
+#if USE_MUSA
+    auto iterator = layout::EPWeightIterator<kNumWeights, kNumChunkBytes>(
+        gin, smem_layout, weights.weights, workspace_layout.get_lb_chunk_idx_counter_ptr());
+    const int lane_idx = ptx::get_lane_idx();
+    while (iterator.next_warp()) {
+        const auto* source = static_cast<const char*>(iterator.src_ptr);
+        auto* destination = static_cast<char*>(iterator.dst_ptr);
+        int bytes_copied = 0;
+        if ((reinterpret_cast<uintptr_t>(source) | reinterpret_cast<uintptr_t>(destination)) % alignof(uint4) == 0) {
+            const auto* __restrict__ source_vectors = reinterpret_cast<const uint4*>(source);
+            auto* __restrict__ destination_vectors = reinterpret_cast<uint4*>(destination);
+            const int num_vectors = iterator.num_chunk_bytes / sizeof(uint4);
+#pragma unroll 8
+            for (int vector_idx = lane_idx; vector_idx < num_vectors; vector_idx += 32)
+                __stcs(destination_vectors + vector_idx, source_vectors[vector_idx]);
+            bytes_copied = num_vectors * sizeof(uint4);
+        }
+        for (int byte_idx = bytes_copied + lane_idx; byte_idx < iterator.num_chunk_bytes; byte_idx += 32)
+            destination[byte_idx] = source[byte_idx];
+    }
+#else
     if (ptx::elect_one_sync()) {
         auto iterator = layout::EPWeightIterator<kNumWeights, kNumChunkBytes>(
             gin, smem_layout, weights.weights, workspace_layout.get_lb_chunk_idx_counter_ptr());
@@ -84,6 +112,7 @@ lb_prefetch_weights(const int* redundancy_mapping,
             ptx::tma_store_wait_read<0>();
         }
     }
+#endif
     __syncwarp();
 
     // Completion barrier

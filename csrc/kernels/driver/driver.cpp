@@ -59,9 +59,17 @@ void copy_engine_push(const CUstream& stream,
     attrs.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
     attrs.flags = cudaMemcpyFlagPreferOverlapWithCompute;
     size_t attr_idx = 0;
+#if defined(MUSART_VERSION) and MUSART_VERSION >= 60000
     CUDA_RUNTIME_CHECK(cudaMemcpyBatchAsync(
         dsts.data(), srcs.data(), sizes.data(), dsts.size(),
         &attrs, &attr_idx, 1, stream));
+#else
+    size_t fail_idx = SIZE_MAX;
+    CUDA_RUNTIME_CHECK(cudaMemcpyBatchAsync(
+        const_cast<void**>(dsts.data()), const_cast<void**>(srcs.data()),
+        const_cast<size_t*>(sizes.data()), dsts.size(),
+        &attrs, &attr_idx, 1, &fail_idx, stream));
+#endif
 }
 
 void copy_engine_sync(const CUstream& stream, const uint64_t& seq_idx,

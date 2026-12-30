@@ -15,6 +15,7 @@ struct alignas(kNumRDMAAlignmentBytes) PPSignals {
     int64_t recv_count[2] = {};
     int64_t arrival[2][2] = {};  // Ring direction, QP index
     int64_t release[2] = {};
+    int chunk_done[2][16] = {};
 };
 EP_STATIC_ASSERT(sizeof(PPSignals) <= kNumMaxSignalBytes, "Too many signals");
 

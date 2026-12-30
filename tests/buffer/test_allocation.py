@@ -26,7 +26,7 @@ def test(local_rank: int, num_local_ranks: int) -> None:
 
     buffer = deep_ep.BucketBuffer(
         group=[group_0, group_1], allocation_plan_or_num_bytes=plan, explicitly_destroy=True)
-    assert bucket_0.is_cuda and bucket_1.is_cuda
+    assert bucket_0.is_musa and bucket_1.is_musa
     assert buffer.storage.dtype == torch.uint8
     assert buffer.storage.numel() == plan.num_bytes
     assert len(buffer.contexts) == 2
@@ -39,7 +39,7 @@ def test(local_rank: int, num_local_ranks: int) -> None:
     buffer.destroy()
 
     buffer = deep_ep.BucketBuffer(group_0, plan.num_bytes, explicitly_destroy=True)
-    assert buffer.storage.is_cuda and buffer.storage.dtype == torch.uint8
+    assert buffer.storage.is_musa and buffer.storage.dtype == torch.uint8
     assert buffer.storage.numel() == plan.num_bytes
     buffer.destroy()
 

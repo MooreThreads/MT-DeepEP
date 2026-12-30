@@ -1,4 +1,5 @@
 import functools
+import hashlib
 import os
 import sys
 from importlib.metadata import distributions
@@ -66,13 +67,43 @@ def find_nccl_root(optional: bool = False):
     Returns:
         root: the NCCL root directory.
     """
-    return find_pkg_root('nccl', lib_name='libnccl.so', optional=optional)
+    # Keep the public EP_NCCL_ROOT_DIR spelling while resolving the MUSA backend.
+    for name in ('EP_NCCL_ROOT_DIR', 'MCCL_HOME', 'MCCL_DIR'):
+        if value := os.environ.get(name):
+            root = str(Path(value).expanduser().resolve())
+            get_nccl_lib_name(root)  # An explicit invalid override must not fall back.
+            return root
+    candidates = [os.environ.get('MUSA_HOME'), os.environ.get('MUSA_PATH'),
+                  '/usr/local/mccl', '/usr/local/musa']
+    for candidate in filter(None, candidates):
+        root = str(Path(candidate).expanduser().resolve())
+        try:
+            get_nccl_lib_name(root)
+            return root
+        except ModuleNotFoundError:
+            pass
+    if not optional:
+        raise ModuleNotFoundError('Cannot find MCCL; set EP_NCCL_ROOT_DIR or MCCL_HOME')
+    return None
 
 
 def get_nccl_lib_name(root: str) -> str:
     """Resolve the unversioned library or the SONAME-only library shipped in pip wheels."""
     lib_dir = Path(root) / 'lib'
-    for path in (lib_dir / 'libnccl.so', *sorted(lib_dir.glob('libnccl.so.*'))):
+    for path in (lib_dir / 'libmccl.so', *sorted(lib_dir.glob('libmccl.so.*'))):
         if path.is_file():
             return path.name
-    raise ModuleNotFoundError(f'libnccl.so not found under {lib_dir}')
+    raise ModuleNotFoundError(f'libmccl.so not found under {lib_dir}')
+
+
+@functools.lru_cache()
+def get_mccl_header_digest(root: str) -> str:
+    """Return a lightweight digest of the MCCL device headers for JIT cache invalidation."""
+    include = Path(root) / 'include'
+    headers = set(include.glob('mccl*.h')) | set((include / 'mccl_device').rglob('*'))
+    digest = hashlib.sha256()
+    for path in sorted(headers):
+        if path.is_file():
+            digest.update(path.relative_to(include).as_posix().encode() + b'\0')
+            digest.update(path.read_bytes())
+    return digest.hexdigest()[:16]

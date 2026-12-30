@@ -18,7 +18,12 @@
 namespace deep_ep::engram {
 
 static void launch_engram_fetch(const deep_jit::NoRefPtr& nccl_dev_comm, const ncclWindow_t& nccl_window,
-                                ncclWindow_t* storage_windows, void* fetched, void* workspace,
+                                ncclWindow_t* storage_windows, void** storage_lsa_ptrs,
+#if defined(MUSART_VERSION)
+                                const int64_t& storage_base_offset, const int64_t& storage_stride_bytes,
+#endif
+                                const int& rank_idx, const int& num_nvl_ranks,
+                                void* fetched, void* workspace,
                                 int* indices,
                                 ncclGinRequest_t* last_gin_requests,
                                 void* sf_shards, void* fetched_sf,
@@ -78,7 +83,12 @@ static void __instantiate_kernel() {{
             .block_dim = dim3(num_threads, 1, 1),
         },
         nccl_dev_comm, nccl_window,
-        storage_windows, fetched, workspace,
+        storage_windows, storage_lsa_ptrs,
+#if defined(MUSART_VERSION)
+        storage_base_offset, storage_stride_bytes,
+#endif
+        rank_idx, num_nvl_ranks,
+        fetched, workspace,
         indices,
         last_gin_requests,
         static_cast<sf_pack_t*>(sf_shards), static_cast<sf_pack_t*>(fetched_sf),
@@ -91,6 +101,8 @@ static void launch_engram_fetch_wait(ncclGinRequest_t* last_gin_requests,
                                      const deep_jit::NoRefPtr& nccl_dev_comm, const ncclWindow_t& nccl_window,
                                      const int& num_rdma_peers,
                                      const int& num_active_gin_contexts,
+                                     const int& local_peer_begin,
+                                     const int& local_peer_end,
                                      const at::cuda::CUDAStream& stream) {
     constexpr int kNumEngramFetchWaitThreads = 1024;
 
@@ -114,7 +126,9 @@ static void __instantiate_kernel() {{
         },
         nccl_dev_comm, nccl_window,
         last_gin_requests,
-        num_active_gin_contexts
+        num_active_gin_contexts,
+        local_peer_begin,
+        local_peer_end
     );
 }
 

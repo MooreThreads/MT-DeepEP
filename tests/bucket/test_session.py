@@ -40,18 +40,18 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace) -> Non
     torch.manual_seed(rank_idx)
 
     # Construct all-gather src and dst buffer (multi-dimensional sources)
-    all_gather_src = torch.randn(numel // num_ranks, dtype=torch.float32, device='cuda').view(-1, 4)
-    all_gather_dst = torch.empty((num_ranks, *all_gather_src.shape), dtype=torch.float32, device='cuda')
+    all_gather_src = torch.randn(numel // num_ranks, dtype=torch.float32, device='musa').view(-1, 4)
+    all_gather_dst = torch.empty((num_ranks, *all_gather_src.shape), dtype=torch.float32, device='musa')
     all_gather_ref = torch.empty_like(all_gather_dst)
-    dist.all_gather_single(all_gather_ref.view(-1), all_gather_src.view(-1), group=group)
+    getattr(dist, 'all_gather_single', dist.all_gather_into_tensor)(all_gather_ref.view(-1), all_gather_src.view(-1), group=group)
 
     # Construct reduce-scatter src and dst buffer
-    reduce_scatter_src = torch.randn(numel, dtype=torch.float32, device='cuda').view(-1, 4)
-    reduce_scatter_ref = torch.empty(numel // num_ranks, dtype=torch.float32, device='cuda')
-    dist.reduce_scatter_single(reduce_scatter_ref, reduce_scatter_src.view(-1), group=group)
+    reduce_scatter_src = torch.randn(numel, dtype=torch.float32, device='musa').view(-1, 4)
+    reduce_scatter_ref = torch.empty(numel // num_ranks, dtype=torch.float32, device='musa')
+    getattr(dist, 'reduce_scatter_single', dist.reduce_scatter_tensor)(reduce_scatter_ref, reduce_scatter_src.view(-1), group=group)
 
     # Construct all-reduce src and dst buffer
-    all_reduce_src = torch.randn(numel, dtype=torch.float32, device='cuda')
+    all_reduce_src = torch.randn(numel, dtype=torch.float32, device='musa')
     all_reduce_ref = all_reduce_src.clone()
     dist.all_reduce(all_reduce_ref, group=group)
 

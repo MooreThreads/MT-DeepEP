@@ -6,7 +6,7 @@ cd "$script_dir"
 # Remove old dist file, build files, and install
 rm -rf build dist
 rm -rf *.egg-info
-python setup.py bdist_wheel
+python setup_musa.py bdist_wheel
 
 # Open users' original directory
 cd "$original_dir"

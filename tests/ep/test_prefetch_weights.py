@@ -55,7 +55,7 @@ def make_blob(global_expert_idx: int, num_bytes: int, payload_idx: int) -> torch
     and RNG launch configs depend on device properties.
     """
     key = global_expert_idx * NUM_PAYLOADS + payload_idx
-    idx = torch.arange(num_bytes, dtype=torch.int64, device='cuda') + key
+    idx = torch.arange(num_bytes, dtype=torch.int64, device='musa') + key
     return (idx % NUM_BLOB_VALUES).to(torch.uint8)
 
 
@@ -93,7 +93,7 @@ def make_redundancy_mapping(num_ranks: int, num_redundant_experts: int, num_expe
     owners = torch.div(table, num_local_experts, rounding_mode='floor')
     assert ((table < 0) | (owners != torch.arange(num_ranks, dtype=torch.int32, device='cpu').unsqueeze(1))).all(), \
         'A rank must never hold a redundant instance of its local experts'
-    return table.contiguous().cuda()
+    return table.contiguous().to(device='musa')
 
 
 def check(redundant_expert_weights: torch.Tensor, redundancy_mapping: torch.Tensor,
@@ -151,7 +151,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace) -> Non
                once_in_node=True)
 
     # This rank's original expert weights, one set per payload size.
-    expert_weight_sets = [[torch.empty((num_local_experts, n), dtype=torch.uint8, device='cuda') for n in payload]
+    expert_weight_sets = [[torch.empty((num_local_experts, n), dtype=torch.uint8, device='musa') for n in payload]
                  for payload in payloads]
 
     *sweep_expert_weight_sets, perf_expert_weights = expert_weight_sets
@@ -183,7 +183,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace) -> Non
                 # The sentinel fill must be visible to peers before anyone pushes
                 for tensor in redundant_expert_weights:
                     tensor.fill_(SENTINEL)
-                torch.cuda.synchronize()
+                torch.musa.synchronize()
                 dist.barrier(group)
 
                 # Alternate flat tensors with 3D/4D views; the expert byte payloads stay the same.
@@ -191,7 +191,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace) -> Non
                     reshape_weights(redundant_expert_weights, (2, 8)) if round_idx % 2 else redundant_expert_weights,
                     reshape_weights(expert_weights, (16,)) if round_idx % 2 else expert_weights,
                     redundancy_mapping, with_sf, previous_event=buffer.capture() if round_idx % 2 else None).wait()
-                torch.cuda.synchronize()
+                torch.musa.synchronize()
 
                 num_pushed = NUM_PAYLOADS if with_sf else 1
                 for payload_idx in range(num_pushed):

@@ -47,6 +47,11 @@ public:
 
     // For load balance
     torch::Tensor lb_storage;
+#if defined(MUSART_VERSION)
+    // Reusable scratch for coalesced col-major SF transpose in dispatch_copy_epilogue:
+    // [0]: grid barrier counter, [1]: grid barrier phase, [2..]: output_row -> linear src slot (-1 = empty/pad).
+    mutable torch::Tensor epilogue_sf_scratch;
+#endif
 
     EPBuffer(const int& rank_idx, const int& num_ranks,
              const int64_t& nccl_comm,
@@ -326,7 +331,7 @@ public:
             EP_HOST_ASSERT(cached_psum_num_recv_tokens_per_expert.has_value());
             EP_HOST_ASSERT(cached_dst_buffer_slot_idx.has_value());
             EP_HOST_ASSERT(cached_recv_src_metadata.has_value());
-            EP_HOST_ASSERT(cached_recv_src_metadata->is_cuda() and cached_recv_src_metadata->is_contiguous());
+            EP_HOST_ASSERT(cached_recv_src_metadata->is_musa() and cached_recv_src_metadata->is_contiguous());
 
             // Hybrid kernels require more
             if (context->num_scaleout_ranks > 1) {
@@ -339,7 +344,7 @@ public:
         const auto [num_tokens, hidden] = get_shape<2>(x);
         const auto num_hidden_bytes = hidden * static_cast<int>(x.element_size());
         const auto num_local_experts = num_experts / context->num_ranks;
-        EP_HOST_ASSERT(x.is_cuda() and x.is_contiguous());
+        EP_HOST_ASSERT(x.is_musa() and x.is_contiguous());
         EP_HOST_ASSERT((x.size(1) * x.element_size()) % sizeof(int4) == 0);
         EP_HOST_ASSERT(num_tokens <= num_max_tokens_per_rank);
 
@@ -351,7 +356,7 @@ public:
             // SF must be FP32 or packed UE8M0x4
             const auto [num_tokens_, num_sf_packs_] = get_shape<2>(sf.value());
             EP_HOST_ASSERT(num_tokens == num_tokens_);
-            EP_HOST_ASSERT(sf->is_cuda());
+            EP_HOST_ASSERT(sf->is_musa());
             EP_HOST_ASSERT(sf->element_size() == sizeof(sf_pack_t));
             num_sf_packs = num_sf_packs_;
             sf_ptr = sf->data_ptr();
@@ -363,14 +368,14 @@ public:
         const auto [num_tokens_, num_topk] = get_shape<2>(topk_idx);
         EP_HOST_ASSERT(num_tokens == num_tokens_);
         EP_HOST_ASSERT(topk_idx.scalar_type() == c10::CppTypeToScalarType<topk_idx_t>::value);
-        EP_HOST_ASSERT(topk_idx.is_cuda() and topk_idx.is_contiguous());
+        EP_HOST_ASSERT(topk_idx.is_musa() and topk_idx.is_contiguous());
 
         // Weights are optional for training backward
         float* topk_weights_ptr = nullptr;
         if (topk_weights.has_value()) {
             const auto [num_tokens__, num_topk_] = get_shape<2>(topk_weights.value());
             EP_HOST_ASSERT(num_tokens == num_tokens__);
-            EP_HOST_ASSERT(topk_weights->is_cuda() and topk_weights->is_contiguous());
+            EP_HOST_ASSERT(topk_weights->is_musa() and topk_weights->is_contiguous());
             topk_weights_ptr = topk_weights->data_ptr<float>();
         }
 
@@ -378,7 +383,7 @@ public:
         int* cumulative_local_expert_recv_stats_ptr = nullptr;
         if (cumulative_local_expert_recv_stats.has_value()) {
             const auto [num_local_experts_] = get_shape<1>(cumulative_local_expert_recv_stats.value());
-            EP_HOST_ASSERT(cumulative_local_expert_recv_stats->is_cuda() and
+            EP_HOST_ASSERT(cumulative_local_expert_recv_stats->is_musa() and
                            cumulative_local_expert_recv_stats->is_contiguous());
             EP_HOST_ASSERT(num_local_experts == num_local_experts_);
             cumulative_local_expert_recv_stats_ptr = cumulative_local_expert_recv_stats->data_ptr<int>();
@@ -396,7 +401,7 @@ public:
         if (cached_mode) {
             const auto& [num_local_experts_] = get_shape<1>(psum_num_recv_tokens_per_expert);
             EP_HOST_ASSERT(num_local_experts == num_local_experts_);
-            EP_HOST_ASSERT(psum_num_recv_tokens_per_expert.is_cuda() and psum_num_recv_tokens_per_expert.is_contiguous());
+            EP_HOST_ASSERT(psum_num_recv_tokens_per_expert.is_musa() and psum_num_recv_tokens_per_expert.is_contiguous());
             EP_HOST_ASSERT(psum_num_recv_tokens_per_expert.scalar_type() == torch::kInt);
         } else {
             // NOTES: for expand mode, the input is exclusive prefix sum, while for non-expand, it is inclusive
@@ -411,7 +416,7 @@ public:
         if (cached_mode) {
             const auto& [num_local_experts_] = get_shape<1>(num_unaligned_recv_tokens_per_expert);
             EP_HOST_ASSERT(num_local_experts == num_local_experts_);
-            EP_HOST_ASSERT(num_unaligned_recv_tokens_per_expert.is_cuda() and num_unaligned_recv_tokens_per_expert.is_contiguous());
+            EP_HOST_ASSERT(num_unaligned_recv_tokens_per_expert.is_musa() and num_unaligned_recv_tokens_per_expert.is_contiguous());
             EP_HOST_ASSERT(num_unaligned_recv_tokens_per_expert.scalar_type() == torch::kInt);
         } else {
             num_unaligned_recv_tokens_per_expert = torch::empty(
@@ -425,7 +430,7 @@ public:
         if (cached_mode) {
             const auto [num_scaleup_ranks] = get_shape<1>(psum_num_recv_tokens_per_scaleup_rank);
             EP_HOST_ASSERT(num_scaleup_ranks == context->num_scaleup_ranks);
-            EP_HOST_ASSERT(psum_num_recv_tokens_per_scaleup_rank.is_cuda() and psum_num_recv_tokens_per_scaleup_rank.is_contiguous());
+            EP_HOST_ASSERT(psum_num_recv_tokens_per_scaleup_rank.is_musa() and psum_num_recv_tokens_per_scaleup_rank.is_contiguous());
             EP_HOST_ASSERT(psum_num_recv_tokens_per_scaleup_rank.scalar_type() == torch::kInt);
         } else {
             psum_num_recv_tokens_per_scaleup_rank = torch::empty(
@@ -440,17 +445,37 @@ public:
             const auto dispatch_token_layout = get_dispatch_token_layout(hidden, x.element_size(), num_sf_packs, num_topk);
             const auto combine_token_layout = get_combine_token_layout(hidden, sizeof(nv_bfloat16), num_topk);
             EP_HOST_ASSERT(num_sms <= kNumMaxSMs);
-            num_channels_per_sm = std::min<int>(
-                (num_smem_bytes - get_num_notify_smem_bytes(context->num_ranks, num_experts)) / dispatch_token_layout.get_num_bytes<true>(),
-                32 - kNumNotifyWarps);
-            num_channels_per_sm = std::min<int>(
-                num_smem_bytes / combine_token_layout.get_num_bytes<true>(),
-                num_channels_per_sm);
-            num_channels_per_sm = std::min<int>(
-                /* 2 kinds of warps */ num_channels_per_sm / 2, kNumMaxChannelsPerSM);
-            if (not prefer_overlap_with_compute)
-                num_channels_per_sm = std::min<int>(num_channels_per_sm, 4);
-            num_channels = num_sms * num_channels_per_sm;
+#if defined(MUSART_VERSION)
+            if (context->num_scaleout_ranks > 1 and allow_multiple_reduction and num_max_tokens_per_rank > 512) {
+                // On multi-node MUSA Hybrid (mr=1), hybrid_dispatch only uses SMEM for forward warps (scale-out warps
+                // stage directly via registers) and hybrid_combine uses 0 SMEM, allowing up to 8 channels/SM within SMEM!
+                const int max_by_dispatch_smem =
+                    (num_smem_bytes - get_num_notify_smem_bytes(context->num_ranks, num_experts)) /
+                    dispatch_token_layout.get_num_bytes<true>();
+                const int max_by_threads = (32 - kNumNotifyWarps) / 2;
+                num_channels_per_sm = std::min<int>({max_by_dispatch_smem, max_by_threads, kNumMaxChannelsPerSM});
+                if (num_channels_per_sm >= 2)
+                    num_channels_per_sm = (num_channels_per_sm / 2) * 2;  // Keep even for 2-wave dispatch split
+                num_channels = num_sms * num_channels_per_sm;
+                if (num_channels > kNumMaxChannels) {
+                    num_channels_per_sm = std::min<int>(num_channels_per_sm, (kNumMaxChannels / num_sms / 2) * 2);
+                    num_channels = num_sms * num_channels_per_sm;
+                }
+            } else
+#endif
+            {
+                num_channels_per_sm = std::min<int>(
+                    (num_smem_bytes - get_num_notify_smem_bytes(context->num_ranks, num_experts)) / dispatch_token_layout.get_num_bytes<true>(),
+                    32 - kNumNotifyWarps);
+                num_channels_per_sm = std::min<int>(
+                    num_smem_bytes / combine_token_layout.get_num_bytes<true>(),
+                    num_channels_per_sm);
+                num_channels_per_sm = std::min<int>(
+                    /* 2 kinds of warps */ num_channels_per_sm / 2, kNumMaxChannelsPerSM);
+                if (not prefer_overlap_with_compute)
+                    num_channels_per_sm = std::min<int>(num_channels_per_sm, 4);
+                num_channels = num_sms * num_channels_per_sm;
+            }
             if (get_env<int>("EP_BUFFER_DEBUG"))
                 printf("Elastic buffer uses %d channels per SM\n", num_channels_per_sm);
         }
@@ -461,7 +486,7 @@ public:
             if (cached_mode) {
                 const auto [num_tokens__, num_topk_] = get_shape<2>(dst_buffer_slot_idx);
                 EP_HOST_ASSERT(num_tokens == num_tokens__ and num_topk == num_topk_);
-                EP_HOST_ASSERT(dst_buffer_slot_idx.is_cuda() and dst_buffer_slot_idx.is_contiguous());
+                EP_HOST_ASSERT(dst_buffer_slot_idx.is_musa() and dst_buffer_slot_idx.is_contiguous());
                 EP_HOST_ASSERT(dst_buffer_slot_idx.scalar_type() == torch::kInt);
             } else {
                 // Allocate a new tensor
@@ -484,7 +509,7 @@ public:
                     get_shape<4>(dst_buffer_slot_idx);
                 EP_HOST_ASSERT(num_channels == num_channels_ and context->num_scaleout_ranks == num_scaleout_ranks_ and
                                num_max_tokens_per_channel == num_max_tokens_per_channel_ and num_topk == num_topk_);
-                EP_HOST_ASSERT(dst_buffer_slot_idx.is_cuda() and dst_buffer_slot_idx.is_contiguous());
+                EP_HOST_ASSERT(dst_buffer_slot_idx.is_musa() and dst_buffer_slot_idx.is_contiguous());
                 EP_HOST_ASSERT(dst_buffer_slot_idx.scalar_type() == torch::kInt);
             } else {
                 dst_buffer_slot_idx = torch::empty(
@@ -507,7 +532,7 @@ public:
                 const auto [num_channels_, num_max_forwarded_tokens_, num_forward_metadata_dims_] = get_shape<3>(token_metadata_at_forward.value());
                 EP_HOST_ASSERT(num_channels == num_channels_ and num_max_forwarded_tokens == num_max_forwarded_tokens_
                                and num_forward_metadata_dims == num_forward_metadata_dims_);
-                EP_HOST_ASSERT(token_metadata_at_forward->is_cuda() and token_metadata_at_forward->is_contiguous());
+                EP_HOST_ASSERT(token_metadata_at_forward->is_musa() and token_metadata_at_forward->is_contiguous());
                 EP_HOST_ASSERT(token_metadata_at_forward->scalar_type() == torch::kInt);
             } else {
                 token_metadata_at_forward = torch::empty(
@@ -526,7 +551,7 @@ public:
                 EP_HOST_ASSERT(num_channels == num_channels__);
                 EP_HOST_ASSERT(d1_ == context->num_scaleout_ranks * num_max_tokens_per_channel + 1);
                 EP_HOST_ASSERT(d2_ == context->num_scaleup_ranks);
-                EP_HOST_ASSERT(channel_linked_list->is_cuda() and channel_linked_list->is_contiguous());
+                EP_HOST_ASSERT(channel_linked_list->is_musa() and channel_linked_list->is_contiguous());
                 EP_HOST_ASSERT(channel_linked_list->scalar_type() == torch::kInt);
             } else {
                 channel_linked_list = torch::empty(
@@ -570,7 +595,7 @@ public:
                         num_sf_packs, sf_token_stride, sf_hidden_stride,
                         num_experts, num_topk, expert_alignment,
                         context->dev_comm, context->window,
-                        context->buffer,
+                        context->buffer, num_buffer_bytes,
                         context->workspace, mapped_host_workspace,
                         context->scaleout_rank_idx, context->scaleup_rank_idx,
                         context->num_scaleout_ranks, context->num_scaleup_ranks,
@@ -720,6 +745,31 @@ public:
             }
             EP_HOST_ASSERT(psum_num_recv_tokens_per_expert.size(0) == num_local_experts);
 
+#if defined(MUSART_VERSION)
+            int* sf_src_map_ptr = nullptr;
+            int* sf_sync_ptr = nullptr;
+            if (sf.has_value() and use_tma_aligned_col_major_sf and
+                jit->device.get_arch_pair() == std::pair{3, 1} and
+                num_hidden_bytes >= 2048 and num_hidden_bytes % 32 == 0 and
+                num_max_tokens_per_rank >= 512 and num_allocated_tokens > 0) {
+                const int64_t required_elems = static_cast<int64_t>(num_allocated_tokens) + 2;
+                if (not epilogue_sf_scratch.defined() or epilogue_sf_scratch.numel() < required_elems) {
+                    const auto prev_stream = at::cuda::getCurrentCUDAStream();
+                    at::cuda::setCurrentCUDAStream(stream);
+                    auto new_scratch = torch::full(
+                        {required_elems}, -1,
+                        torch::TensorOptions().device(torch::kCUDA).dtype(torch::kInt));
+                    new_scratch.slice(0, 0, 2).zero_();
+                    at::cuda::setCurrentCUDAStream(prev_stream);
+                    epilogue_sf_scratch = std::move(new_scratch);
+                }
+                sf_sync_ptr = epilogue_sf_scratch.data_ptr<int>();
+                sf_src_map_ptr = sf_sync_ptr + 2;
+                if (tensors_to_record_opt.has_value())
+                    tensors_to_record_opt->get().push_back(epilogue_sf_scratch);
+            }
+#endif
+
             // Launch copy kernels with full SMs
             launch_dispatch_copy_epilogue(context->buffer, context->workspace,
                                           psum_num_recv_tokens_per_scaleup_rank.data_ptr<int>(),
@@ -740,6 +790,9 @@ public:
                                           num_channels,
                                           do_expand, cached_mode,
                                           do_zero_padding,
+#if defined(MUSART_VERSION)
+                                          sf_src_map_ptr, sf_sync_ptr, num_allocated_tokens,
+#endif
                                           stream);
 
             auto result = pybind11::make_tuple(
@@ -812,17 +865,17 @@ public:
 
         // Check data
         const auto [num_tokens, hidden] = get_shape<2>(x);
-        EP_HOST_ASSERT(x.is_cuda() and x.is_contiguous());
+        EP_HOST_ASSERT(x.is_musa() and x.is_contiguous());
         EP_HOST_ASSERT(x.scalar_type() == torch::kBFloat16);
         EP_HOST_ASSERT((x.size(1) * x.element_size()) % sizeof(int4) == 0);
 
         // Check tensors at dispatch
         const auto [num_combined_tokens, num_topk] = get_shape<2>(combined_topk_idx);
         const auto [num_scaleup_ranks] = get_shape<1>(psum_num_recv_tokens_per_scaleup_rank);
-        EP_HOST_ASSERT(combined_topk_idx.is_cuda() and combined_topk_idx.is_contiguous());
+        EP_HOST_ASSERT(combined_topk_idx.is_musa() and combined_topk_idx.is_contiguous());
         EP_HOST_ASSERT(combined_topk_idx.scalar_type() == c10::CppTypeToScalarType<topk_idx_t>::value);
         EP_HOST_ASSERT(num_scaleup_ranks == context->num_scaleup_ranks);
-        EP_HOST_ASSERT(psum_num_recv_tokens_per_scaleup_rank.is_cuda() and psum_num_recv_tokens_per_scaleup_rank.is_contiguous());
+        EP_HOST_ASSERT(psum_num_recv_tokens_per_scaleup_rank.is_musa() and psum_num_recv_tokens_per_scaleup_rank.is_contiguous());
         EP_HOST_ASSERT(psum_num_recv_tokens_per_scaleup_rank.scalar_type() == torch::kInt);
         EP_HOST_ASSERT(num_combined_tokens <= num_max_tokens_per_rank);
 
@@ -831,7 +884,7 @@ public:
         const auto [num_reduced_tokens, num_topk_p2] = get_shape<2>(src_metadata);
         EP_HOST_ASSERT(num_reduced_tokens == (use_expanded_layout ? num_reduced_tokens : num_tokens));
         EP_HOST_ASSERT(num_topk_p2 == num_topk + 2);
-        EP_HOST_ASSERT(src_metadata.is_cuda() and src_metadata.is_contiguous());
+        EP_HOST_ASSERT(src_metadata.is_musa() and src_metadata.is_contiguous());
         EP_HOST_ASSERT(src_metadata.scalar_type() == torch::kInt);
 
         // Check optional tensors
@@ -843,7 +896,7 @@ public:
                 const auto [num_tokens__, num_topk__] = get_shape<2>(topk_weights.value());
                 EP_HOST_ASSERT(num_tokens == num_tokens__ and num_topk == num_topk__);
             }
-            EP_HOST_ASSERT(topk_weights->is_cuda() and topk_weights->is_contiguous());
+            EP_HOST_ASSERT(topk_weights->is_musa() and topk_weights->is_contiguous());
             EP_HOST_ASSERT(topk_weights->scalar_type() == torch::kFloat);
         }
 
@@ -851,7 +904,7 @@ public:
         for (int i = 0; i < 2; ++ i) {
             if (bias_opts[i].has_value()) {
                 auto bias = bias_opts[i].value();
-                EP_HOST_ASSERT(bias.dim() == 2 and bias.is_cuda() and bias.is_contiguous());
+                EP_HOST_ASSERT(bias.dim() == 2 and bias.is_musa() and bias.is_contiguous());
                 EP_HOST_ASSERT(bias.scalar_type() == x.scalar_type());
                 EP_HOST_ASSERT(bias.size(0) == num_combined_tokens and bias.size(1) == hidden);
             }
@@ -879,7 +932,7 @@ public:
             token_metadata_at_forward_ptr = token_metadata_at_forward->data_ptr<int>();
             EP_HOST_ASSERT(d1 == context->num_scaleout_ranks * num_max_tokens_per_channel + 1);
             EP_HOST_ASSERT(d2 == 2 + num_topk * 2);
-            EP_HOST_ASSERT(token_metadata_at_forward->is_cuda() and token_metadata_at_forward->is_contiguous());
+            EP_HOST_ASSERT(token_metadata_at_forward->is_musa() and token_metadata_at_forward->is_contiguous());
             EP_HOST_ASSERT(token_metadata_at_forward->scalar_type() == torch::kInt);
 
             // Per-scaleup-peer-per-channel linked list
@@ -888,7 +941,7 @@ public:
             EP_HOST_ASSERT(num_channels == num_channels__);
             EP_HOST_ASSERT(d1_ == context->num_scaleout_ranks * num_max_tokens_per_channel + 1);
             EP_HOST_ASSERT(d2_ == context->num_scaleup_ranks);
-            EP_HOST_ASSERT(channel_linked_list->is_cuda() and channel_linked_list->is_contiguous());
+            EP_HOST_ASSERT(channel_linked_list->is_musa() and channel_linked_list->is_contiguous());
             EP_HOST_ASSERT(channel_linked_list->scalar_type() == torch::kInt);
         }
 
@@ -991,7 +1044,7 @@ public:
         EP_HOST_ASSERT(redundant_expert_weights.size() == expert_weights.size());
         EP_HOST_ASSERT(not expert_weights.empty());
         EP_HOST_ASSERT(redundant_expert_weights.size() <= layout::kNumMaxWeightEntries);
-        EP_HOST_ASSERT(redundancy_mapping.is_cuda() and redundancy_mapping.is_contiguous());
+        EP_HOST_ASSERT(redundancy_mapping.is_musa() and redundancy_mapping.is_contiguous());
         EP_HOST_ASSERT(redundancy_mapping.dim() == 2);
         EP_HOST_ASSERT(redundancy_mapping.size(0) == context->num_nvl_ranks);
         EP_HOST_ASSERT(redundancy_mapping.scalar_type() == torch::kInt);
@@ -1005,8 +1058,8 @@ public:
         for (int i = 0; i < num_weights; ++ i) {
             const auto& redundant_expert_weight = redundant_expert_weights[i];
             const auto& expert_weight = expert_weights[i];
-            EP_HOST_ASSERT(redundant_expert_weight.is_cuda() and redundant_expert_weight.is_contiguous());
-            EP_HOST_ASSERT(expert_weight.is_cuda() and expert_weight.is_contiguous());
+            EP_HOST_ASSERT(redundant_expert_weight.is_musa() and redundant_expert_weight.is_contiguous());
+            EP_HOST_ASSERT(expert_weight.is_musa() and expert_weight.is_contiguous());
             EP_HOST_ASSERT(redundant_expert_weight.dim() >= 1);
             EP_HOST_ASSERT(expert_weight.dim() >= 1);
             EP_HOST_ASSERT(redundant_expert_weight.size(0) == num_redundant_experts);
@@ -1048,9 +1101,9 @@ public:
                     const std::optional<EventHandle>& previous_event) const {
         // Checks
         EP_HOST_ASSERT(num_sms > 0 and num_sms <= jit->device.get_num_sms());
-        EP_HOST_ASSERT(redundant_expert_grads.is_cuda() and redundant_expert_grads.is_contiguous());
-        EP_HOST_ASSERT(expert_grads.is_cuda() and expert_grads.is_contiguous());
-        EP_HOST_ASSERT(redundancy_mapping.is_cuda() and redundancy_mapping.is_contiguous());
+        EP_HOST_ASSERT(redundant_expert_grads.is_musa() and redundant_expert_grads.is_contiguous());
+        EP_HOST_ASSERT(expert_grads.is_musa() and expert_grads.is_contiguous());
+        EP_HOST_ASSERT(redundancy_mapping.is_musa() and redundancy_mapping.is_contiguous());
         EP_HOST_ASSERT(redundant_expert_grads.dim() == 2);
         EP_HOST_ASSERT(expert_grads.dim() == 2);
         EP_HOST_ASSERT(redundancy_mapping.dim() == 2);

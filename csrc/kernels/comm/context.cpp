@@ -66,10 +66,15 @@ std::tuple<int, int> get_gin_min_stride(const int64_t& nccl_comm) {
     const auto comm = reinterpret_cast<ncclComm_t>(nccl_comm);
     const int num_ranks = ncclTeamWorld(comm).nRanks;
 
+#if defined(MUSART_VERSION) && defined(MCCL_COMM_PROPERTIES_V2_SIZE)
     ncclCommProperties props = NCCL_COMM_PROPERTIES_INITIALIZER;
     NCCL_CHECK(ncclCommQueryProperties(comm, &props));
-    EP_HOST_ASSERT(num_ranks % props.ginMinStride == 0);
-    return {props.ginMinStride, num_ranks / props.ginMinStride};
+    const int stride = props.ginMinStride > 0 ? props.ginMinStride : 1;
+    EP_HOST_ASSERT(num_ranks % stride == 0);
+    return {stride, num_ranks / stride};
+#else
+    return {1, num_ranks};
+#endif
 }
 
 Context::Context(const int64_t& nccl_comm, const symmetric::shared_comm_t& shared_comm,
@@ -126,24 +131,37 @@ Context::Context(const int64_t& nccl_comm, const symmetric::shared_comm_t& share
             (allow_hybrid_mode ? props.railedGinType : props.ginType) != NCCL_GIN_TYPE_NONE and
             "NCCL GIN is unavailable. This is usually due to a network configuration issue, "
             "such as `allow_hybrid_mode=0` (disable direct RDMA kernels) in multi-plane network.");
-        EP_HOST_ASSERT(
-            props.ginSupport[NCCL_GIN_TYPE_GDAKI] and
-            "NCCL GDAKI is unavailable for this communicator.");
-
-        gin_min_stride = props.ginMinStride;
-        reqs.ginType = NCCL_GIN_TYPE_GDAKI;
+#if defined(MUSART_VERSION) && defined(MCCL_COMM_PROPERTIES_V2_SIZE)
+        if (num_ranks > ncclTeamLsa(comm).nRanks) {
+            EP_HOST_ASSERT(props.ginSupportsStrongSignals > 0 and
+                           "MCCL GIN does not support the required strong signals");
+            EP_HOST_ASSERT(props.ginSupportsVASignals > 0 and
+                           "MCCL GIN does not support the required VA signals");
+        }
+#endif
+#if defined(MUSART_VERSION) && defined(MCCL_COMM_PROPERTIES_V2_SIZE)
+        gin_min_stride = (allow_hybrid_mode and num_rdma_storage_bytes > 0 and props.ginMinStride > 0)
+            ? props.ginMinStride : 1;
+#endif
         reqs.ginContextCount = num_allocated_qps;
         reqs.ginExclusiveContexts = true;
         reqs.ginQueueDepth = qp_depth > 0 ? qp_depth : kDefaultQPDepth;
 
         // Customized RDMA barrier needs extra signals
         reqs.ginSignalCount = num_ranks + 2 * 2;
+#if defined(MUSART_VERSION) && defined(MCCL_COMM_PROPERTIES_V2_SIZE)
         if (allow_hybrid_mode and num_rdma_storage_bytes > 0) {
             reqs.ginCustomStride = gin_min_stride;
             reqs.ginConnectionType = NCCL_GIN_CONNECTION_CUSTOM_STRIDE;
         } else {
             reqs.ginConnectionType = allow_hybrid_mode ? NCCL_GIN_CONNECTION_RAIL : NCCL_GIN_CONNECTION_FULL;
         }
+        if (num_rdma_storage_bytes > 0 and not allow_hybrid_mode) {
+            reqs.ginForceEnable = true;
+        }
+#else
+        reqs.ginConnectionType = allow_hybrid_mode ? NCCL_GIN_CONNECTION_RAIL : NCCL_GIN_CONNECTION_FULL;
+#endif
 
         // SL index
         if (std::getenv("EP_DEFAULT_RDMA_SL") != nullptr)
@@ -153,7 +171,7 @@ Context::Context(const int64_t& nccl_comm, const symmetric::shared_comm_t& share
         if (std::getenv("EP_OVERRIDE_RDMA_SL") != nullptr)
             reqs.ginTrafficClass = get_env<int>("EP_OVERRIDE_RDMA_SL");
     }
-#if NCCL_VERSION_CODE >= NCCL_VERSION(2, 31, 0)
+#if 0 // NCCL_VERSION_CODE >= NCCL_VERSION(2, 31, 0)
     reqs.useRuntimeVersion = true;
     dev_comm.ptr = malloc(props.devCommRuntimeVersionSize);
 #else
@@ -162,6 +180,11 @@ Context::Context(const int64_t& nccl_comm, const symmetric::shared_comm_t& share
 #endif
     EP_HOST_ASSERT(dev_comm.ptr != nullptr);
     NCCL_CHECK(ncclDevCommCreate(comm, &reqs, static_cast<ncclDevComm_t*>(dev_comm.ptr)));
+    if (get_env("EP_DISABLE_GIN", 0) == 0) {
+        const auto actual_gin_contexts = static_cast<int>(static_cast<ncclDevComm_t*>(dev_comm.ptr)->ginContextCount);
+        if (actual_gin_contexts > 0)
+            this->num_allocated_qps = actual_gin_contexts;
+    }
 
     // Now we know the NVLink domain size
     ncclTeam_t lsaTeam = ncclTeamLsa(comm);
@@ -182,12 +205,35 @@ Context::Context(const int64_t& nccl_comm, const symmetric::shared_comm_t& share
     EP_HOST_ASSERT(num_scaleout_ranks <= kNumMaxScaleoutRanks and num_scaleup_ranks <= kNumMaxScaleupRanks);
     is_scaleup_nvlink = num_scaleup_ranks == num_nvl_ranks;
 
+#if defined(MUSART_VERSION)
+    // On MUSA, MCCL supports CPU-backed storage only as the host suffix of a
+    // mixed GPU+host GIN-only window (not as a standalone host-only window).
+    const bool use_musa_mixed_storage_window = (num_rdma_storage_bytes > 0) and use_cpu_rdma_storage;
+#endif
     if (main_context == nullptr) {
+#if defined(MUSART_VERSION)
+        if (use_musa_mixed_storage_window) {
+            symmetric_memory = symmetric::alloc(
+                num_workspace_bytes + num_gpu_buffer_bytes, 0, false);
+            storage_symmetric_memory = symmetric::alloc(
+                kNumAllocationAlignmentBytes, num_rdma_storage_bytes,
+                use_cpu_rdma_storage,
+                allow_hybrid_mode, gin_min_stride, rank_idx / gin_min_stride,
+                shared_comm);
+        } else {
+            symmetric_memory = symmetric::alloc(
+                num_workspace_bytes + num_gpu_buffer_bytes, num_rdma_storage_bytes,
+                use_cpu_rdma_storage,
+                allow_hybrid_mode, gin_min_stride, rank_idx / gin_min_stride,
+                shared_comm);
+        }
+#else
         symmetric_memory = symmetric::alloc(
             num_workspace_bytes + num_gpu_buffer_bytes, num_rdma_storage_bytes,
             use_cpu_rdma_storage,
             allow_hybrid_mode, gin_min_stride, rank_idx / gin_min_stride,
             shared_comm);
+#endif
     } else {
         symmetric_memory = main_context->symmetric_memory;
     }
@@ -205,6 +251,32 @@ Context::Context(const int64_t& nccl_comm, const symmetric::shared_comm_t& share
         CUDA_RUNTIME_CHECK(cudaMemset(workspace, 0, num_workspace_bytes));
 
     if (num_rdma_storage_bytes > 0) {
+#if defined(MUSART_VERSION)
+        auto* storage_mem = use_musa_mixed_storage_window ? storage_symmetric_memory.get() : symmetric_memory.get();
+        auto* storage_base_ptr = math::advance_ptr(storage_mem->ptr, storage_mem->num_sym_bytes);
+        local_rdma_storage_ptr = math::advance_ptr(storage_base_ptr, (rank_idx % gin_min_stride) * num_rdma_storage_bytes);
+
+        rdma_storage_windows.resize(gin_min_stride, nullptr);
+        if (use_musa_mixed_storage_window) {
+            const int64_t mixed_total_bytes =
+                storage_mem->num_sym_bytes + static_cast<int64_t>(gin_min_stride) * num_rdma_storage_bytes;
+            NCCL_CHECK(ncclCommWindowRegister(
+                comm, storage_mem->ptr, mixed_total_bytes,
+                &storage_mixed_window, NCCL_WIN_GIN_ONLY));
+            for (int i = 0; i < gin_min_stride; ++ i)
+                rdma_storage_windows[i] = storage_mixed_window;
+            rdma_storage_base_offset = storage_mem->num_sym_bytes;
+        } else {
+            const int storage_win_flags = (!use_cpu_rdma_storage) ? NCCL_WIN_DEFAULT : NCCL_WIN_GIN_ONLY;
+            for (int i = 0; i < gin_min_stride; ++ i) {
+                auto* storage_ptr = math::advance_ptr(storage_base_ptr, i * num_rdma_storage_bytes);
+                NCCL_CHECK(ncclCommWindowRegister(
+                    comm, storage_ptr, num_rdma_storage_bytes,
+                    &rdma_storage_windows[i], storage_win_flags));
+            }
+            rdma_storage_base_offset = 0;
+        }
+#else
         auto* storage_base_ptr = math::advance_ptr(symmetric_memory->ptr, symmetric_memory->num_sym_bytes);
         local_rdma_storage_ptr = math::advance_ptr(storage_base_ptr, (rank_idx % gin_min_stride) * num_rdma_storage_bytes);
 
@@ -215,11 +287,45 @@ Context::Context(const int64_t& nccl_comm, const symmetric::shared_comm_t& share
                 comm, storage_ptr, num_rdma_storage_bytes,
                 &rdma_storage_windows[i], NCCL_WIN_GIN_ONLY));
         }
+#endif
 
         CUDA_RUNTIME_CHECK(cudaMalloc(reinterpret_cast<void**>(&rdma_storage_windows_gpu), sizeof(ncclWindow_t) * gin_min_stride));
         CUDA_RUNTIME_CHECK(cudaMemcpy(
             rdma_storage_windows_gpu, rdma_storage_windows.data(),
             sizeof(ncclWindow_t) * gin_min_stride, cudaMemcpyHostToDevice));
+
+#if defined(MUSART_VERSION)
+        if (!use_cpu_rdma_storage) {
+            std::vector<void*> lsa_ptrs(num_nvl_ranks, nullptr);
+            bool all_ok = true;
+            for (int r = 0; r < num_nvl_ranks; ++r) {
+                if (gin_min_stride > 1) {
+                    // Hybrid mode: local node's gin_min_stride shards are mapped contiguously at storage_base_ptr
+                    // and each peer within the LSA team can be reached via its window or local mapping.
+                    if (r < gin_min_stride) {
+                        lsa_ptrs[r] = math::advance_ptr(storage_base_ptr, r * num_rdma_storage_bytes);
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                } else {
+                    void* ptr = nullptr;
+                    if (ncclGetLsaDevicePointer(rdma_storage_windows[0], 0, r, &ptr) == ncclSuccess && ptr != nullptr) {
+                        lsa_ptrs[r] = ptr;
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (all_ok) {
+                CUDA_RUNTIME_CHECK(cudaMalloc(reinterpret_cast<void**>(&rdma_storage_lsa_ptrs_gpu), sizeof(void*) * num_nvl_ranks));
+                CUDA_RUNTIME_CHECK(cudaMemcpy(
+                    rdma_storage_lsa_ptrs_gpu, lsa_ptrs.data(),
+                    sizeof(void*) * num_nvl_ranks, cudaMemcpyHostToDevice));
+            }
+        }
+#endif
     }
 }
 
@@ -243,14 +349,31 @@ std::tuple<int, int> Context::get_logical_domain_size() const {
 
 void Context::finalize() {
     EP_HOST_ASSERT(not finalized);
+    if (rdma_storage_lsa_ptrs_gpu != nullptr) {
+        CUDA_RUNTIME_CHECK(cudaFree(rdma_storage_lsa_ptrs_gpu));
+        rdma_storage_lsa_ptrs_gpu = nullptr;
+    }
     if (rdma_storage_windows_gpu != nullptr) {
         CUDA_RUNTIME_CHECK(cudaFree(rdma_storage_windows_gpu));
         rdma_storage_windows_gpu = nullptr;
     }
+#if defined(MUSART_VERSION)
+    if (storage_mixed_window != nullptr) {
+        NCCL_CHECK(ncclCommWindowDeregister(comm, storage_mixed_window));
+        storage_mixed_window = nullptr;
+    } else {
+        for (const auto storage_window: rdma_storage_windows)
+            NCCL_CHECK(ncclCommWindowDeregister(comm, storage_window));
+    }
+    rdma_storage_windows.clear();
+    local_rdma_storage_ptr = nullptr;
+    storage_symmetric_memory.reset();
+#else
     for (const auto storage_window: rdma_storage_windows)
         NCCL_CHECK(ncclCommWindowDeregister(comm, storage_window));
     rdma_storage_windows.clear();
     local_rdma_storage_ptr = nullptr;
+#endif
 
     // Deregister window
     NCCL_CHECK(ncclCommWindowDeregister(comm, window));

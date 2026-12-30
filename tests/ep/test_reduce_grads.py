@@ -36,7 +36,7 @@ def make_pattern(hidden: int, key: int) -> torch.Tensor:
     Plain arithmetic rather than an RNG: it must come out bit-identical on every GPU,
     and RNG launch configs depend on device properties.
     """
-    idx = torch.arange(hidden, dtype=torch.int64, device='cuda') + key
+    idx = torch.arange(hidden, dtype=torch.int64, device='musa') + key
     return ((idx % NUM_PATTERN_VALUES) - NUM_PATTERN_VALUES // 2).to(torch.float32)
 
 
@@ -92,7 +92,7 @@ def make_redundancy_mapping(num_ranks: int, num_redundant_experts: int, num_expe
     owners = torch.div(table, num_local_experts, rounding_mode='floor')
     assert ((table < 0) | (owners != torch.arange(num_ranks, dtype=torch.int32, device='cpu').unsqueeze(1))).all(), \
         'A rank must never hold a redundant instance of its local experts'
-    return table.contiguous().cuda()
+    return table.contiguous().to(device='musa')
 
 
 def expected_expert_grads(redundancy_mapping: torch.Tensor, rank_idx: int, num_ranks: int,
@@ -155,7 +155,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace) -> Non
 
     # This rank's original expert gradients, one set per hidden size. They stay
     # local -- the kernel only reduces into them, so they never have to be symmetric.
-    expert_grad_sets = [torch.empty((num_local_experts, h), dtype=torch.float32, device='cuda') for h in hiddens]
+    expert_grad_sets = [torch.empty((num_local_experts, h), dtype=torch.float32, device='musa') for h in hiddens]
 
     *sweep_expert_grad_sets, perf_expert_grads = expert_grad_sets
     *sweep_redundant_expert_grad_sets, perf_redundant_expert_grads = redundant_expert_grad_sets
@@ -178,13 +178,13 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace) -> Non
 
             # The seed must be visible to peers before anyone pulls
             seed_buffers(hidden, expert_grads, redundant_expert_grads)
-            torch.cuda.synchronize()
+            torch.musa.synchronize()
             dist.barrier(group)
 
             buffer.lb_reduce_grads(
                 redundant_expert_grads, expert_grads, redundancy_mapping, num_sms=num_sms,
                 previous_event=buffer.capture() if round_idx % 2 else None).wait()
-            torch.cuda.synchronize()
+            torch.musa.synchronize()
 
             expected = expected_expert_grads(redundancy_mapping, rank_idx, num_ranks,
                                           num_redundant_experts, num_local_experts, hidden)
@@ -217,7 +217,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace) -> Non
     # accumulation away from whatever `torch.empty` left in the pages.
     perf_expert_grads.zero_()
     perf_redundant_expert_grads.zero_()
-    torch.cuda.synchronize()
+    torch.musa.synchronize()
     dist.barrier(group)
 
     t, _, _ = bench(lambda: buffer.lb_reduce_grads(

@@ -1,5 +1,11 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <tuple>
+#include <deep_ep/common/compiled.cuh>
+#include <deep_ep/common/exception.cuh>
+
 namespace deep_ep::math {
 
 template <typename T>

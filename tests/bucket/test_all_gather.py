@@ -62,7 +62,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace) -> Non
             for j, gathered in enumerate(buckets):
                 shard_numel = gathered.numel() // num_ranks
                 if j == 0:
-                    src = torch.randn(shard_numel, dtype=torch.float32, device='cuda').add_(rank_idx)
+                    src = torch.randn(shard_numel, dtype=torch.float32, device='musa').add_(rank_idx)
                 else:
                     src = gathered[rank_idx * shard_numel:(rank_idx + 1) * shard_numel].normal_().add_(rank_idx)
                 srcs.append(src)
@@ -82,11 +82,12 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace) -> Non
     # Perf NCCL
     shard_numel = perf_gathered.numel() // num_ranks
     src = perf_gathered[rank_idx * shard_numel:(rank_idx + 1) * shard_numel].normal_().add_(rank_idx)
-    nccl_dst = torch.empty(perf_gathered.numel(), dtype=torch.float32, device='cuda')
+    nccl_dst = torch.empty(perf_gathered.numel(), dtype=torch.float32, device='musa')
     dist.all_gather_into_tensor(nccl_dst, src, group=group)
     nccl_t = bench_kineto(
         lambda: dist.all_gather_into_tensor(nccl_dst, src, group=group),
-        kernel_names='ncclDevKernel_AllGather', barrier_comm_profiling=True,
+        kernel_names='mcclDevKernel_AllGather' if src.device.type == 'musa' else 'ncclDevKernel_AllGather',
+        barrier_comm_profiling=True,
         barrier=buffer.barrier)
 
     # Perf ours

@@ -27,7 +27,11 @@ rdma_reduce_scatter(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window
                     const int num_buckets,
                     const __grid_constant__ comm::BucketList buckets) {
     // Check slots
+#if USE_MUSA
+    constexpr int kNumBytesPerChunk = (kNumRanks <= 8 ? 256 : 128) * 1024;
+#else
     constexpr int kNumBytesPerChunk = 32 * 1024;
+#endif
     constexpr int kNumElemsPerChunk = kNumBytesPerChunk / sizeof(float);
     constexpr int kNumSlotsPerRank = layout::ChunkStorage::kNumBytes / kNumBytesPerChunk / kNumRanks;
 
@@ -61,9 +65,13 @@ rdma_reduce_scatter(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window
     constexpr int kNumSendQPsPerWarp = 4;
     const int qp_idx = [&] {
         if (warp_idx < kNumIssueWarps) {
+#if USE_MUSA
+            return (sm_idx * kNumIssueWarps + warp_idx + lane_idx) % kNumQPs;
+#else
             // Send issue lanes stripe across the QPs assigned to their issue warp.
             return ((sm_idx * kNumIssueWarps + warp_idx) * kNumSendQPsPerWarp +
                     lane_idx % kNumSendQPsPerWarp) % kNumQPs;
+#endif
         }
 
         // Place credit QPs after send QPs, wrapping when the pool is shared.
@@ -163,11 +171,19 @@ rdma_reduce_scatter(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window
                     if (full_chunk) {
                         #pragma unroll
                         for (int k = 0; k < kNumVecsPerIter; ++ k)
+#if USE_MUSA
+                            values[k] = dst_ptr[vec_idx + k * 32];
+#else
                             values[k] = ptx::ld_with_gt_pred(dst_ptr + vec_idx + k * 32);
+#endif
                     } else {
                         #pragma unroll
                         for (int k = 0; k < kNumVecsPerIter; ++ k)
+#if USE_MUSA
+                            values[k] = (num_vecs > vec_idx + k * 32) ? dst_ptr[vec_idx + k * 32] : make_float4(0, 0, 0, 0);
+#else
                             values[k] = ptx::ld_with_gt_pred(dst_ptr + vec_idx + k * 32, num_vecs, vec_idx + k * 32);
+#endif
                     }
 
                     #pragma unroll 1
@@ -254,7 +270,11 @@ rdma_reduce_scatter_bf16(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t w
                     const int num_buckets,
                     const __grid_constant__ comm::BucketList buckets) {
     // Check slots
+#if USE_MUSA
+    constexpr int kNumCommBytesPerChunk = (kNumRanks <= 8 ? 256 : 128) * 1024;
+#else
     constexpr int kNumCommBytesPerChunk = (kNumRanks <= 8 ? 64 : 32) * 1024;
+#endif
     constexpr int kNumBytesPerChunk = 2 * kNumCommBytesPerChunk;
     constexpr int kNumElemsPerChunk = kNumBytesPerChunk / sizeof(float);
     constexpr int kNumSlotsPerRank = layout::ChunkStorage::kNumBytes / kNumCommBytesPerChunk / kNumRanks;
@@ -296,6 +316,19 @@ rdma_reduce_scatter_bf16(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t w
     constexpr int kCastBarrierBaseIdx = 1;
     constexpr int kReduceBarrierBaseIdx = kCastBarrierBaseIdx + kNumCastGroups;
     EP_STATIC_ASSERT(kCastBarrierBaseIdx + kNumCastGroups + kNumReduceGroups - 1 < 16, "Too many cast/reduce groups for named barriers");
+#if USE_MUSA
+    if (threadIdx.x == 0) {
+        for (int group = 0; group < kNumCastGroups; ++group) {
+            __musa::async_barrier barrier(kCastBarrierBaseIdx + group);
+            barrier.init_arrival((kNumCastThreadsPerGroup + 32) / 32);
+        }
+        for (int group = 0; group < kNumReduceGroups; ++group) {
+            __musa::async_barrier barrier(kReduceBarrierBaseIdx + group);
+            barrier.init_arrival((kNumReduceThreadsPerGroup + 32) / 32);
+        }
+    }
+    __syncthreads_lm();
+#endif
 
     // Indices
     const auto sm_idx = static_cast<int>(blockIdx.x);

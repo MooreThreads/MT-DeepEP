@@ -80,15 +80,27 @@ public:
         const auto num_workspace_bytes = math::align<int64_t>(
             sizeof(layout::BucketWorkspace),
             kNumAllocationAlignmentBytes);
+#if defined(MUSART_VERSION)
+        // MUSA has no hardware multimem; disable LSA multimem allocation on MUSA only.
+        constexpr bool allow_lsa_multimem = false;
+#else
+        constexpr bool allow_lsa_multimem = true;
+#endif
+
         contexts.reserve(num_groups);
         for (int i = 0; i < num_groups; ++ i) {
             const auto [num_rdma_ranks, num_nvl_ranks] = comm::get_physical_domain_size(nccl_comms[i]);
+#if defined(MUSART_VERSION)
+            constexpr int kNumBucketRDMAMusaQPs = 16;
+            const auto num_allocated_qps = num_rdma_ranks == 1 ? 1 : std::min(kNumBucketRDMAMusaQPs, kNumMaxQPs / num_rdma_ranks);
+#else
             const auto num_allocated_qps = num_rdma_ranks == 1 ? 1 : kNumMaxQPs / num_rdma_ranks;
+#endif
             contexts.emplace_back(std::make_shared<comm::Context>(
                 nccl_comms[i], symmetric::shared_comm_t{}, num_ranks[i], rank_indices[i],
                 num_workspace_bytes, num_storage_bytes, 0, true,
                 true, sl_idx, num_allocated_qps,
-                0, 0, num_gpu_timeout_secs, num_nvl_ranks > 1,
+                0, 0, num_gpu_timeout_secs, allow_lsa_multimem and num_nvl_ranks > 1,
                 contexts.empty() ? nullptr : contexts.front()));
             auto& workspace = *static_cast<layout::BucketWorkspace*>(contexts.back()->workspace);
             contexts.back()->set_barrier_signals(&workspace.signals[i].barrier);
@@ -139,7 +151,7 @@ public:
         for (int bucket_idx = 0; bucket_idx < num_buckets; ++ bucket_idx) {
             // TODO: support other dtypes
             const auto& src = srcs[bucket_idx];
-            EP_HOST_ASSERT(src.is_cuda() and src.is_contiguous());
+            EP_HOST_ASSERT(src.is_musa() and src.is_contiguous());
             EP_HOST_ASSERT(src.scalar_type() == torch::kFloat and src.numel() > 0);
             EP_HOST_ASSERT(src.nbytes() % (context->num_ranks * sizeof(longlong4_t)) == 0);
             EP_HOST_ASSERT(src.nbytes() % (context->num_ranks * kNumTMAAlignmentBytes) == 0);
@@ -197,7 +209,9 @@ public:
 
         // Check context
         const auto& context = contexts[context_idx];
+#if !defined(MUSART_VERSION)
         EP_HOST_ASSERT(context->num_nvl_ranks == 1 or context->buffer_multimem != nullptr);
+#endif
 
         // Create bucket list
         const auto storage_begin = reinterpret_cast<uintptr_t>(storage.data_ptr());
@@ -207,7 +221,7 @@ public:
         dsts.reserve(num_buckets);
         for (int bucket_idx = 0; bucket_idx < num_buckets; ++ bucket_idx) {
             const auto& src = srcs[bucket_idx];
-            EP_HOST_ASSERT(src.is_cuda() and src.is_contiguous());
+            EP_HOST_ASSERT(src.is_musa() and src.is_contiguous());
             EP_HOST_ASSERT(src.scalar_type() == torch::kFloat and src.numel() > 0);
             // Each rank reduces one shard (numel / num_ranks) of float4 vectors
             EP_HOST_ASSERT(src.nbytes() % (context->num_ranks * sizeof(float4)) == 0);
@@ -233,9 +247,28 @@ public:
         const auto compute_stream = at::cuda::getCurrentCUDAStream();
         const auto comm_stream = comm::get_comm_stream();
         comm::stream_wait(comm_stream, compute_stream);
-        launch_all_reduce(
-            *context, num_buckets, buckets, context_idx,
-            num_sms, context->num_gpu_timeout_cycles, scale, comm_stream);
+#if defined(MUSART_VERSION)
+        if (context->num_nvl_ranks > 1 and context->buffer_multimem == nullptr) {
+            for (int bucket_idx = 0; bucket_idx < num_buckets; ++bucket_idx)
+                buckets[bucket_idx].num_bytes /= context->num_ranks;
+            launch_reduce_scatter(
+                context->dev_comm, context->window,
+                context->workspace, context->buffer, context->buffer_multimem,
+                num_buckets, buckets, context->num_rdma_ranks, context->num_nvl_ranks,
+                num_sms, context->num_allocated_qps, context->num_gpu_timeout_cycles,
+                scale, "fp32", context_idx, comm_stream);
+            launch_all_gather(*context, num_buckets, buckets, std::nullopt, context_idx,
+                              seq_indices[context_idx], nvl_bandwidth, rdma_bandwidth, comm_stream);
+            if (context->num_rdma_ranks > 1)
+                comm::barrier(*context, context->barrier_signals, comm_stream,
+                              context->num_gpu_timeout_cycles, false, true, false);
+        } else
+#endif
+        {
+            launch_all_reduce(
+                *context, num_buckets, buckets, context_idx,
+                num_sms, context->num_gpu_timeout_cycles, scale, comm_stream);
+        }
 
         auto event = stream_control_epilogue();
         return {dsts, event, num_sms};
@@ -266,9 +299,9 @@ public:
         gathered.reserve(num_buckets);
         for (int bucket_idx = 0; bucket_idx < num_buckets; ++ bucket_idx) {
             const auto& src = srcs[bucket_idx];
-            EP_HOST_ASSERT(src.is_cuda() and src.is_contiguous());
+            EP_HOST_ASSERT(src.is_musa() and src.is_contiguous());
             EP_HOST_ASSERT(src.numel() > 0);
-            EP_HOST_ASSERT(dsts.empty() or (dsts[bucket_idx].is_cuda() and dsts[bucket_idx].is_contiguous()));
+            EP_HOST_ASSERT(dsts.empty() or (dsts[bucket_idx].is_musa() and dsts[bucket_idx].is_contiguous()));
 
             const auto num_shard_bytes = static_cast<int64_t>(src.nbytes());
             const auto src_offset = math::ptr_diff(src.data_ptr(), storage.data_ptr());

@@ -52,7 +52,11 @@ public:
             sizeof(layout::PPSignals),
             kNumAllocationAlignmentBytes);
         const auto [num_rdma_ranks, _] = comm::get_physical_domain_size(nccl_comm);
+#if defined(MUSART_VERSION)
+        const auto num_allocated_qps = num_rdma_ranks == 1 ? 1 : kNumPPRDMAQPs;
+#else
         const auto num_allocated_qps = num_rdma_ranks == 1 ? 1 : kNumMaxQPs / num_rdma_ranks;
+#endif
         context = std::make_shared<comm::Context>(
             nccl_comm, symmetric::shared_comm_t{}, num_ranks, rank_idx,
             num_workspace_bytes, num_storage_bytes, 0, true,
@@ -80,7 +84,7 @@ public:
         EP_HOST_ASSERT(not destroyed);
 
         // Check input
-        EP_HOST_ASSERT(x.is_cuda() and x.is_contiguous() and x.nbytes() > 0);
+        EP_HOST_ASSERT(x.is_musa() and x.is_contiguous() and x.nbytes() > 0);
         EP_HOST_ASSERT(reinterpret_cast<uintptr_t>(x.data_ptr()) % kNumTMAAlignmentBytes == 0 and
                        x.nbytes() % kNumTMAAlignmentBytes == 0 and x.nbytes() <= num_max_tensor_bytes);
         EP_HOST_ASSERT((dst_rank_idx == (context->rank_idx + 1) % context->num_ranks or
@@ -97,7 +101,7 @@ public:
         EP_HOST_ASSERT(not destroyed);
 
         // Check input
-        EP_HOST_ASSERT(x.is_cuda() and x.is_contiguous() and x.nbytes() > 0);
+        EP_HOST_ASSERT(x.is_musa() and x.is_contiguous() and x.nbytes() > 0);
         EP_HOST_ASSERT(reinterpret_cast<uintptr_t>(x.data_ptr()) % kNumTMAAlignmentBytes == 0 and
                        x.nbytes() % kNumTMAAlignmentBytes == 0 and x.nbytes() <= num_max_tensor_bytes);
         EP_HOST_ASSERT((src_rank_idx == (context->rank_idx + 1) % context->num_ranks or

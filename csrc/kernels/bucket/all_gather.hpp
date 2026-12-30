@@ -66,9 +66,7 @@ static void __instantiate_kernel() {{
         EP_HOST_ASSERT(context.num_nvl_ranks <= kNumMaxNVLRanks and
                        "Number of NVLink ranks exceeds the maximum workspace size");
 
-        // Build copy descriptors
-        std::vector<size_t> sizes;
-        std::vector<void*> dst_ptrs, src_ptrs;
+        // Build sync signals
         std::vector<uint64_t*> write_signals, wait_signals;
         write_signals.reserve(context.num_nvl_ranks - 1);
         wait_signals.reserve(context.num_nvl_ranks - 1);
@@ -78,8 +76,44 @@ static void __instantiate_kernel() {{
             write_signals.push_back(
                 static_cast<uint64_t*>(context.get_sym_ptr(signals.base, peer_rank_idx)) + context.nvl_rank_idx);
             wait_signals.push_back(signals.base + peer_rank_idx);
+        }
 
-            // Create copies
+        // Wait arrival & push & write
+        driver::copy_engine_sync(stream, driver::increase_seq_idx(stream, seq_idx), write_signals, wait_signals);
+#if defined(MUSART_VERSION)
+        // On MUSA, musaMemcpyBatchAsync runs copies in parallel across peers only when each batch
+        // contains at most one descriptor per peer; issue one batch per bucket to saturate all MTLinks.
+        std::vector<size_t> sizes;
+        std::vector<void*> dst_ptrs, src_ptrs;
+        sizes.reserve(context.num_nvl_ranks);
+        dst_ptrs.reserve(context.num_nvl_ranks);
+        src_ptrs.reserve(context.num_nvl_ranks);
+        for (int bucket_idx = 0; bucket_idx < num_buckets; ++ bucket_idx) {
+            const auto& [offset, num_bytes] = buckets[bucket_idx];
+            const auto shard_offset = offset + context.nvl_rank_idx * num_bytes;
+            const auto src_offset = src_buckets.has_value() ? (*src_buckets)[bucket_idx].offset : shard_offset;
+            const auto src_ptr = math::advance_ptr(context.buffer, src_offset);
+            dst_ptrs.clear();
+            src_ptrs.clear();
+            sizes.clear();
+            for (int rank_offset = 1; rank_offset < context.num_nvl_ranks; ++ rank_offset) {
+                const auto peer_rank_idx = (context.nvl_rank_idx + rank_offset) % context.num_nvl_ranks;
+                dst_ptrs.push_back(context.get_sym_ptr(math::advance_ptr(context.buffer, shard_offset), peer_rank_idx));
+                src_ptrs.push_back(src_ptr);
+                sizes.push_back(num_bytes);
+            }
+            if (src_buckets.has_value() and src_offset != shard_offset) {
+                dst_ptrs.push_back(math::advance_ptr(context.buffer, shard_offset));
+                src_ptrs.push_back(src_ptr);
+                sizes.push_back(num_bytes);
+            }
+            driver::copy_engine_push(stream, dst_ptrs, src_ptrs, sizes);
+        }
+#else
+        std::vector<size_t> sizes;
+        std::vector<void*> dst_ptrs, src_ptrs;
+        for (int rank_offset = 1; rank_offset < context.num_nvl_ranks; ++ rank_offset) {
+            const auto peer_rank_idx = (context.nvl_rank_idx + rank_offset) % context.num_nvl_ranks;
             for (int bucket_idx = 0; bucket_idx < num_buckets; ++ bucket_idx) {
                 const auto& [offset, num_bytes] = buckets[bucket_idx];
                 const auto shard_offset = offset + context.nvl_rank_idx * num_bytes;
@@ -89,22 +123,17 @@ static void __instantiate_kernel() {{
                 sizes.push_back(num_bytes);
             }
         }
-
-        // Out-of-buffer inputs also need a local copy
         for (int bucket_idx = 0; src_buckets.has_value() and bucket_idx < num_buckets; ++ bucket_idx) {
             const auto& [offset, num_bytes] = buckets[bucket_idx];
             const auto shard_offset = offset + context.nvl_rank_idx * num_bytes;
             if ((*src_buckets)[bucket_idx].offset == shard_offset)
                 continue;
-
             dst_ptrs.push_back(math::advance_ptr(context.buffer, shard_offset));
             src_ptrs.push_back(math::advance_ptr(context.buffer, (*src_buckets)[bucket_idx].offset));
             sizes.push_back(num_bytes);
         }
-
-        // Wait arrival & push & write
-        driver::copy_engine_sync(stream, driver::increase_seq_idx(stream, seq_idx), write_signals, wait_signals);
         driver::copy_engine_push(stream, dst_ptrs, src_ptrs, sizes);
+#endif
         driver::copy_engine_sync(stream, driver::increase_seq_idx(stream, seq_idx), write_signals, wait_signals);
     } else if (context.num_rdma_ranks > 1 and context.num_nvl_ranks > 1) {
         // Hybrid: one SM issues RDMA to one peer with `kNumQPsPerChunk` QPs, the CE forwards arrived chunks over NVLink
@@ -199,8 +228,13 @@ static void __instantiate_kernel() {{
         for (int bucket_idx = 0; bucket_idx < num_buckets; ++ bucket_idx) {
             const auto& [offset, num_bytes] = buckets[bucket_idx];
             push_to_nvl_peers(offset + context.rank_idx * num_bytes, num_bytes);
+#if defined(MUSART_VERSION)
+            flush_pushes();
+#endif
         }
+#if !defined(MUSART_VERSION)
         flush_pushes();
+#endif
 
         // Forward RDMA results over NVLink, chunk by chunk
         auto& signals = static_cast<layout::BucketWorkspace*>(context.workspace)->signals[context_idx].all_gather;
@@ -219,8 +253,13 @@ static void __instantiate_kernel() {{
                     const int peer_rank_idx = (context.rdma_rank_idx + rank_offset) % context.num_rdma_ranks;
                     const auto src_rank_idx = peer_rank_idx * context.num_nvl_ranks + context.nvl_rank_idx;
                     push_to_nvl_peers(offset + src_rank_idx * num_bucket_bytes + chunk_offset, num_bytes);
+#if defined(MUSART_VERSION)
+                    flush_pushes();
+#endif
                 }
+#if !defined(MUSART_VERSION)
                 flush_pushes();
+#endif
             }
         }
         EP_HOST_ASSERT(chunk_idx == num_chunks);

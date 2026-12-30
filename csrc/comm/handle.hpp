@@ -11,7 +11,8 @@ static void register_apis(pybind11::module_& m) {
         .def("get_logical_domain_size", &Context::get_logical_domain_size)
         .def_readonly("num_workspace_bytes", &Context::num_workspace_bytes)
         .def_readonly("num_gpu_buffer_bytes", &Context::num_gpu_buffer_bytes)
-        .def_readonly("num_rdma_storage_bytes", &Context::num_rdma_storage_bytes);
+        .def_readonly("num_rdma_storage_bytes", &Context::num_rdma_storage_bytes)
+        .def_readonly("num_allocated_qps", &Context::num_allocated_qps);
 
     m.def("barrier", [](const std::shared_ptr<Context>& context,
                         const bool& with_cpu_sync, const bool& sequential, const bool& wait_comm_stream) {

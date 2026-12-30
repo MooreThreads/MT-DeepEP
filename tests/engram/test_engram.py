@@ -6,6 +6,7 @@ import torch.distributed as dist
 import deep_ep
 from deep_ep.utils.envs import init_dist, dist_print
 from deep_ep.utils.math import ceil_div, per_token_cast_to_fp8
+from deep_ep.utils.refs import equal_values, index_rows
 from deep_ep.utils.testing import bench_kineto
 
 
@@ -42,12 +43,12 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     # Write buffer: each rank writes its own local storages into the NCCL window
     local_storages, sfs = [], [] if args.use_fp8 else None
     for num_entries in num_entries_per_layer:
-        local_bf16 = torch.randn((num_entries, args.hidden), dtype=torch.bfloat16, device='cuda')
+        local_bf16 = torch.randn((num_entries, args.hidden), dtype=torch.bfloat16, device='musa')
         if args.use_fp8:
             local_storage, local_sf = per_token_cast_to_fp8(local_bf16)
             # Replicate the scaling factors so any rank can fetch any entry's factors locally
-            sf = torch.empty((num_ranks * num_entries, local_sf.shape[1]), dtype=local_sf.dtype, device='cuda')
-            dist.all_gather_single(sf, local_sf, group=group)
+            sf = torch.empty((num_ranks * num_entries, local_sf.shape[1]), dtype=local_sf.dtype, device='musa')
+            getattr(dist, 'all_gather_single', dist.all_gather_into_tensor)(sf, local_sf, group=group)
             sfs.append(sf)
         else:
             local_storage = local_bf16
@@ -60,29 +61,29 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         for num_entries in num_entries_per_layer:
             table_size = num_ranks * num_entries // args.num_entries_per_token
             table_offsets = torch.arange(
-                args.num_entries_per_token, device='cuda', dtype=torch.int) * table_size
+                args.num_entries_per_token, device='musa', dtype=torch.int) * table_size
             indices_per_layer.append(table_offsets + torch.randint(
                 0, table_size, (args.num_tokens, args.num_entries_per_token),
-                device='cuda', dtype=torch.int))
+                device='musa', dtype=torch.int))
         return torch.stack(indices_per_layer)
 
     # Correctness check
     if not args.skip_check:
         global_storages = []
         for local_storage in local_storages:
-            global_storage = torch.empty((num_ranks * local_storage.shape[0], args.hidden), dtype=dtype, device='cuda')
-            dist.all_gather_single(global_storage, local_storage, group=group)
+            global_storage = torch.empty((num_ranks * local_storage.shape[0], args.hidden), dtype=dtype, device='musa')
+            getattr(dist, 'all_gather_single', dist.all_gather_into_tensor)(global_storage, local_storage, group=group)
             global_storages.append(global_storage)
 
         # Verify that layers can be waited in both forward and reverse order
         for layer_order in (range(num_layers), reversed(range(num_layers))):
             indices = gen_indices()
             ref_data_per_layer = [
-                global_storages[layer_idx][indices[layer_idx].view(-1)].view(args.num_tokens, -1)
+                index_rows(global_storages[layer_idx], indices[layer_idx].view(-1).long()).view(args.num_tokens, -1)
                 for layer_idx in range(num_layers)
             ]
             ref_sf_per_layer = [
-                sfs[layer_idx][indices[layer_idx].view(-1)].view(args.num_tokens, -1)
+                sfs[layer_idx][indices[layer_idx].view(-1).long()].view(args.num_tokens, -1)
                 for layer_idx in range(num_layers)
             ] if args.use_fp8 else None
 
@@ -90,7 +91,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             for layer_idx in layer_order:
                 fetched = hooks[layer_idx]()
                 data, fetched_sf = fetched if args.use_fp8 else (fetched, None)
-                assert torch.equal(ref_data_per_layer[layer_idx], data), f'data mismatch ({layer_idx=})'
+                assert equal_values(ref_data_per_layer[layer_idx], data).all(), f'data mismatch ({layer_idx=})'
                 if args.use_fp8:
                     assert torch.equal(ref_sf_per_layer[layer_idx], fetched_sf), \
                         f'fp8 scaling-factor mismatch ({layer_idx=})'

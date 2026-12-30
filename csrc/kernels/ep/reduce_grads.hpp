@@ -27,19 +27,31 @@ static void launch_lb_reduce_grads(const comm::Context& context,
                                    const int64_t& hidden,
                                    const int& num_sms,
                                    const at::cuda::CUDAStream& stream) {
-    // Each warp owns one chunk buffer
+    constexpr int num_smem_layout_bytes = sizeof(layout::EPLBSharedMemoryLayout);
+#if defined(MUSART_VERSION)
+    constexpr int num_chunk_bytes = 8 * 1024;
+    constexpr int num_warps = 32;
+    constexpr int num_smem_bytes = num_smem_layout_bytes + sizeof(layout::EPLBGradientTasks);
+    EP_HOST_ASSERT(num_smem_bytes <= jit->device.get_num_smem_bytes());
+#else
     constexpr int num_chunk_bytes = 24 * 1024;
     constexpr int num_bytes_per_warp = num_chunk_bytes + sizeof(ptx::mbarrier);
-    constexpr int num_smem_layout_bytes = sizeof(layout::EPLBSharedMemoryLayout);
     const int num_smem_bytes = jit->device.get_num_smem_bytes();
-    const int num_warps = (num_smem_bytes - num_smem_layout_bytes) / num_bytes_per_warp;
-    const int num_threads = num_warps * 32;
     EP_HOST_ASSERT(num_smem_layout_bytes + num_bytes_per_warp <= num_smem_bytes);
-    EP_HOST_ASSERT(num_warps <= 32);
+    const int num_warps = std::min(32, (num_smem_bytes - num_smem_layout_bytes) / num_bytes_per_warp);
+    EP_HOST_ASSERT(num_warps > 0 and num_warps <= 32);
+#endif
+    const int num_threads = num_warps * 32;
 
-    // Gradient descriptor
-    const layout::EPWeight weight = {redundant_expert_grads, expert_grads, hidden * static_cast<int64_t>(sizeof(float))};
+    // Pack the single weight descriptor
+    const layout::EPWeight weight = {
+        .redundant_expert_weights = redundant_expert_grads,
+        .expert_weights = expert_grads,
+        .num_bytes_per_expert = hidden * static_cast<int64_t>(sizeof(float)),
+    };
+#if !defined(MUSART_VERSION)
     EP_HOST_ASSERT(weight.num_bytes_per_expert % kNumTMAAlignmentBytes == 0);
+#endif
 
     // Compile
     const auto kernel = jit->compile("ep_lb_reduce_grads", std::format(R"(

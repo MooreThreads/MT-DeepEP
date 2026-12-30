@@ -60,7 +60,7 @@ class EngramBuffer(BufferBase):
 
         num_max_local_ranks = int(os.getenv('EP_NUM_MAX_LOCAL_RANKS', 16)) if allow_hybrid_mode else 1
         num_registered_bytes = num_gpu_bytes + num_rdma_storage_bytes * num_max_local_ranks + (1 << 32)
-        num_total_gpu_bytes = torch.cuda.get_device_properties('cuda').total_memory
+        num_total_gpu_bytes = torch.musa.get_device_properties('musa').total_memory
         if num_registered_bytes > num_total_gpu_bytes:
             os.environ['NCCL_WIN_STRIDE'] = str(align(num_registered_bytes, 1 << 32))
 
@@ -93,21 +93,24 @@ class EngramBuffer(BufferBase):
                 num_gpu_timeout_secs,
                 explicitly_destroy)
         self.context = self.runtime.context
+        self.num_allocated_qps = self.context.num_allocated_qps
 
         self.num_scaleout_ranks, self.num_scaleup_ranks = self.get_logical_domain_size()
         self.scaleout_rank_idx = self.rank_idx // self.num_scaleup_ranks
         self.scaleup_rank_idx = self.rank_idx % self.num_scaleup_ranks
         self.num_rdma_ranks, self.num_nvlink_ranks = self.get_physical_domain_size()
 
-        torch.cuda.synchronize()
-        group.barrier()
-        torch.cuda.synchronize()
+        torch.musa.synchronize()
+        dist.barrier(group=group, device_ids=[torch.musa.current_device()])
+        torch.musa.synchronize()
 
     def destroy(self) -> None:
         """Destroy the runtime. Requires ``explicitly_destroy=True`` at construction."""
         super().destroy()
         self.context = None
-        self.nccl_comm_handle = None
+        if self.nccl_comm_handle is not None:
+            self.nccl_comm_handle.destroy()
+            self.nccl_comm_handle = None
 
     @staticmethod
     def get_storage_size_hint(group: dist.ProcessGroup,

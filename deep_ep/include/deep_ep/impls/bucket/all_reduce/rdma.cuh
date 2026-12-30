@@ -27,7 +27,11 @@ rdma_all_reduce(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window,
     // Check slots
     // Chunk indices fit in int for every supported workspace size.
     EP_STATIC_ASSERT(kNumRanks > 1, "RDMA all-reduce requires multiple RDMA ranks");
+#if USE_MUSA
+    constexpr int kNumChunkBytes = (kNumRanks <= 8 ? 256 : 128) * 1024;
+#else
     constexpr int kNumChunkBytes = (kNumRanks <= 64 ? 64 : 32) * 1024;
+#endif
     constexpr int kNumSlotsPerRank = layout::ChunkStorage::kNumBytes / kNumChunkBytes / kNumRanks;
     EP_STATIC_ASSERT(kNumSlotsPerRank > 0, "Insufficient chunk storage for RDMA all-reduce");
     EP_STATIC_ASSERT(kNumSmemBytesPerReduceWarp > 0 and
@@ -62,9 +66,11 @@ rdma_all_reduce(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window,
     const auto rs_head = signals.counters;
     const auto rs_tail = rs_head + kNumRanks * kNumSlotsPerRank;
 
+#if !USE_MUSA
     // Shared memory and mbarriers for TMA reduction
     extern __shared__ __align__(kNumTMAAlignmentBytes) int8_t smem[];
     __shared__ __align__(8) uint64_t mbarriers[kNumReduceWarps];
+#endif
 
     // Every launch starts with fresh signal counters
     EP_STATIC_ASSERT(sizeof(layout::AllReduceSignals) % sizeof(int4) == 0 and
@@ -75,8 +81,10 @@ rdma_all_reduce(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window,
     #pragma unroll
     for (int i = global_thread_idx; i < kNumSignalVecs; i += kNumGlobalThreads)
         signal_vecs[i] = make_int4(0, 0, 0, 0);
+#if !USE_MUSA
     if (thread_idx < kNumReduceWarps)
         ptx::mbarrier_init_with_fence(reinterpret_cast<ptx::mbarrier*>(mbarriers + thread_idx), 1);
+#endif
 
     // Barrier to make the cleared signals visible and ensure data arrival
     comm::gpu_barrier<true, kNumRanks, 1,
@@ -134,9 +142,11 @@ rdma_all_reduce(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window,
         // Reduce warps consume their owned chunks in the deterministic cyclic rank order
         const int reduce_warp_idx = warp_idx - kNumIssueWarps;
         const int global_reduce_warp_idx = sm_idx * kNumReduceWarps + reduce_warp_idx;
+#if !USE_MUSA
         const auto mbarrier_ptr = reinterpret_cast<ptx::mbarrier*>(mbarriers + reduce_warp_idx);
         const auto smem_ptr = smem + reduce_warp_idx * kNumSmemBytesPerReduceWarp;
         ptx::arrival_phase phase = 0;
+#endif
         auto iterator = layout::ChunkIterator<kNumChunkBytes, kNumRanks * kNumGlobalReduceWarps>(
             num_buckets, buckets, rank_idx + kNumRanks * global_reduce_warp_idx);
 
@@ -156,6 +166,7 @@ rdma_all_reduce(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window,
                 const int src_rank_idx = (rank_idx + i) % kNumRanks;
                 const auto rs_tail_ptr = rs_tail + src_rank_idx * kNumSlotsPerRank + slot_idx;
 
+                const auto recv_ptr = chunks.get_chunk_ptr(src_rank_idx, slot_idx);
                 if (ptx::elect_one_sync()) {
                     comm::timeout_while<kNumTimeoutCycles>([=](const bool& is_last_check) {
                         const auto tail_val = ptx::ld_acquire_sys(rs_tail_ptr);
@@ -169,11 +180,26 @@ rdma_all_reduce(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window,
                         }
                         return false;
                     });
+                }
+                __syncwarp();
 
-                    const auto recv_ptr = chunks.get_chunk_ptr(src_rank_idx, slot_idx);
-                    #pragma unroll 1
-                    for (int offset = 0; offset < iterator.num_chunk_bytes; offset += kNumSmemBytesPerReduceWarp) {
-                        const int num_bytes = min(kNumSmemBytesPerReduceWarp, iterator.num_chunk_bytes - offset);
+#if USE_MUSA
+                {
+                    auto* out_vec = reinterpret_cast<float4*>(out_ptr);
+                    const auto* in_vec = static_cast<const float4*>(recv_ptr);
+                    const int num_vecs = iterator.num_chunk_bytes / static_cast<int>(sizeof(float4));
+                    #pragma unroll 4
+                    for (int vec = lane_idx; vec < num_vecs; vec += 32) {
+                        const auto packed = __ldcg(reinterpret_cast<const int4*>(in_vec + vec));
+                        out_vec[vec] = ptx::fadd4(out_vec[vec], reinterpret_cast<const float4&>(packed));
+                    }
+                    __syncwarp();
+                }
+#else
+                #pragma unroll 1
+                for (int offset = 0; offset < iterator.num_chunk_bytes; offset += kNumSmemBytesPerReduceWarp) {
+                    const int num_bytes = min(kNumSmemBytesPerReduceWarp, iterator.num_chunk_bytes - offset);
+                    if (ptx::elect_one_sync()) {
                         ptx::tma_store_wait();
                         ptx::tma_load_1d(
                             smem_ptr, math::advance_ptr<const void>(recv_ptr, offset),
@@ -184,6 +210,9 @@ rdma_all_reduce(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window,
                             math::advance_ptr<float>(out_ptr, offset), smem_ptr, num_bytes);
                         ptx::tma_store_commit();
                     }
+                }
+#endif
+                if (ptx::elect_one_sync()) {
                     ptx::tma_store_wait();
                     gin.signal<ncclTeamTagRail>(
                         src_rank_idx,

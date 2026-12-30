@@ -52,23 +52,23 @@ def measure(fn: Callable[[], Any], group: dist.ProcessGroup, flush: torch.Tensor
     # Warmup
     for _ in range(NUM_WARMUPS):
         fn()
-    torch.cuda.synchronize()
+    torch.musa.synchronize()
 
     # Keep cache flushing and rank synchronization outside the measured interval
-    start_events = [torch.cuda.Event(enable_timing=True) for _ in range(num_tests)]
-    end_events = [torch.cuda.Event(enable_timing=True) for _ in range(num_tests)]
+    start_events = [torch.musa.Event(enable_timing=True) for _ in range(num_tests)]
+    end_events = [torch.musa.Event(enable_timing=True) for _ in range(num_tests)]
     for start, end in zip(start_events, end_events, strict=True):
         flush.zero_()
         dist.barrier(group=group)
-        torch.cuda._sleep(NUM_SLEEP_CYCLES)
+        torch.musa._sleep(NUM_SLEEP_CYCLES)
         start.record()
         fn()
         end.record()
-    torch.cuda.synchronize()
+    torch.musa.synchronize()
 
     # Take the median of the slowest rank's duration for each sample, in microseconds
     times_us = torch.tensor([s.elapsed_time(e) * 1000 for s, e in zip(start_events, end_events, strict=True)],
-                            dtype=torch.float64, device='cuda')
+                            dtype=torch.float64, device='musa')
     dist.all_reduce(times_us, op=dist.ReduceOp.MAX, group=group)
     return statistics.median(times_us.cpu().tolist())
 
@@ -79,9 +79,9 @@ def nccl_collective(op: str, inputs: List[torch.Tensor], outputs: List[torch.Ten
             if op == 'all_reduce':
                 dist.all_reduce(src, group=group)
             elif op == 'reduce_scatter':
-                dist.reduce_scatter_single(dst, src, group=group)
+                getattr(dist, 'reduce_scatter_single', dist.reduce_scatter_tensor)(dst, src, group=group)
             else:
-                dist.all_gather_single(dst, src[:src.numel() // group.size()], group=group)
+                getattr(dist, 'all_gather_single', dist.all_gather_into_tensor)(dst, src[:src.numel() // group.size()], group=group)
 
 
 def get_nccl_sm_budget(profile: str) -> str:
@@ -110,7 +110,7 @@ def get_skip_reason(op: str, num_rdma_ranks: int, num_nvl_ranks: int, comm_preci
 def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace, profile: str, result_path: str) -> None:
     rank_idx, num_ranks, group = init_dist(local_rank, num_local_ranks, args.seed)
     num_rdma_ranks, num_nvl_ranks = deep_ep.comm.get_physical_domain_size(group)
-    num_device_sms = torch.cuda.get_device_properties('cuda').multi_processor_count
+    num_device_sms = torch.musa.get_device_properties('musa').multi_processor_count
     assert all(num_sms is None or 2 <= num_sms <= num_device_sms for num_sms in args.num_sms)
 
     nccl_sm_budget = get_nccl_sm_budget(profile)
@@ -143,7 +143,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace, profil
     cases = [(op, size, count) for op in args.ops for size in args.num_bytes for count in args.num_buckets
              if applicable and (profile not in ('tree', 'nvls', 'nvls-tree') or op == 'all_reduce')]
     random.Random(args.seed).shuffle(cases)
-    flush = torch.empty(NUM_FLUSH_BYTES, dtype=torch.uint8, device='cuda')
+    flush = torch.empty(NUM_FLUSH_BYTES, dtype=torch.uint8, device='musa')
     rows = []
 
     for op, num_bytes, num_buckets in cases:
@@ -153,9 +153,9 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace, profil
             print(f' > Case: {op}, requested={num_bytes}, bucket_bytes={sizes}, precision={precision}', flush=True)
 
         # Perf NCCL
-        inputs = [torch.zeros(size // torch.float32.itemsize, dtype=torch.float32, device='cuda') for size in sizes]
+        inputs = [torch.zeros(size // torch.float32.itemsize, dtype=torch.float32, device='musa') for size in sizes]
         outputs = [torch.empty_like(src) if op != 'reduce_scatter' else
-                   torch.empty(src.numel() // num_ranks, dtype=src.dtype, device='cuda') for src in inputs]
+                   torch.empty(src.numel() // num_ranks, dtype=src.dtype, device='musa') for src in inputs]
         baselines = []
         for coalesced in ([False, True] if num_buckets > 1 else [False]):
             fn = partial(nccl_collective, op, inputs, outputs, group, coalesced)
@@ -168,7 +168,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace, profil
                   f'{nccl_us:7.1f} us | {sum(sizes) / nccl_us / 1000:5.1f} GB/s', flush=True)
 
         del fn, inputs, outputs
-        torch.cuda.empty_cache()
+        torch.musa.empty_cache()
 
         # Perf DeepEP only in the auto profile
         deep_ep_us, best_num_sms = None, None

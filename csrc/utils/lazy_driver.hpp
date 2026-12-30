@@ -11,8 +11,13 @@ namespace deep_ep {
 static void* get_driver_handle() {
     static void* handle = nullptr;
     if (handle == nullptr) {
+#if defined(MUSA_VERSION)
+        handle = dlopen("libmusa.so.1", RTLD_LAZY | RTLD_LOCAL);
+        EP_HOST_ASSERT(handle != nullptr and "Failed to load MUSA driver `libmusa.so.1`");
+#else
         handle = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
         EP_HOST_ASSERT(handle != nullptr and "Failed to load CUDA driver `libcuda.so.1`");
+#endif
     }
     return handle;
 }

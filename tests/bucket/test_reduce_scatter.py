@@ -71,13 +71,13 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace) -> Non
 
     handle = buffer.reduce_scatter([src_0, src_1], num_sms=num_sms, group=group, scale=scale, comm_precision=args.comm_precision)
     dsts = handle.wait()
-    assert 0 < handle.num_sms <= torch.cuda.get_device_properties('cuda').multi_processor_count
+    assert 0 < handle.num_sms <= torch.musa.get_device_properties('musa').multi_processor_count
     for src, dst, reference_input in zip((src_0, src_1), dsts, reference_inputs, strict=True):
         assert dst.data_ptr() == src.data_ptr() + rank_idx * dst.nbytes
 
-        reference = torch.zeros(src.numel() // num_ranks, dtype=torch.float32, device='cuda')
+        reference = torch.zeros(src.numel() // num_ranks, dtype=torch.float32, device='musa')
         if num_nvl_ranks > 1:
-            dist.reduce_scatter_single(reference, reference_input, group=group)
+            getattr(dist, 'reduce_scatter_single', dist.reduce_scatter_tensor)(reference, reference_input, group=group)
         else:
             reference_input_all_to_all = torch.empty_like(reference_input)
             torch.distributed.all_to_all_single(reference_input_all_to_all, reference_input)
@@ -97,10 +97,10 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace) -> Non
     torch.manual_seed(rank_idx)
     original = torch.randn_like(perf_src)
     nccl_input = original.clone()
-    nccl_output = torch.empty(perf_src.numel() // num_ranks, dtype=torch.float32, device='cuda')
+    nccl_output = torch.empty(perf_src.numel() // num_ranks, dtype=torch.float32, device='musa')
     nccl_duration = bench_kineto(
-        lambda: dist.reduce_scatter_single(nccl_output, nccl_input, group=group),
-        kernel_names='ncclDevKernel_ReduceScatter', barrier_comm_profiling=True,
+        lambda: getattr(dist, 'reduce_scatter_single', dist.reduce_scatter_tensor)(nccl_output, nccl_input, group=group),
+        kernel_names='mcclDevKernel_ReduceScatter' if perf_src.device.type == 'musa' else 'ncclDevKernel_ReduceScatter', barrier_comm_profiling=True,
         barrier=buffer.barrier)
 
     # Perf ours

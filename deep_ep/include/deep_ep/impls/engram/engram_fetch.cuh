@@ -1,6 +1,10 @@
 #pragma once
 
+#if defined(__MUSACC__)
+#include <musa/atomic>
+#else
 #include <cuda/atomic>
+#endif
 #include <deep_ep/comm/barrier.cuh>
 #include <deep_ep/common/compiled.cuh>
 #include <deep_ep/common/math.cuh>
@@ -9,6 +13,12 @@
 
 
 namespace deep_ep::engram {
+
+#if USE_MUSA
+namespace gpu_atomic = musa;
+#else
+namespace gpu_atomic = cuda;
+#endif
 
 template <int kNumRDMAPeers, int kNumGinContexts, int kNumIssueWarps>
 struct EngramIssueWarpLayout {
@@ -55,6 +65,13 @@ engram_fetch_impl(
     const ncclDevComm_t nccl_dev_comm,
     const ncclWindow_t nccl_window,
     const ncclWindow_t* storage_windows,
+    void* const* storage_lsa_ptrs,
+#if USE_MUSA
+    const int64_t storage_base_offset,
+    const int64_t storage_stride_bytes,
+#endif
+    const int rank_idx,
+    const int num_nvl_ranks,
     void* fetched,
     void* workspace_ptr,
     int* indices,
@@ -80,6 +97,38 @@ engram_fetch_impl(
     if (warp_idx < kNumIssueWarpsPerSM) {
         constexpr int kNumPeerContexts = kNumRDMAPeers * kNumQPs;
         const auto issue_warp_idx = sm_idx * kNumIssueWarpsPerSM + warp_idx;
+#if USE_MUSA
+        // Fast path when all ranks are in the local MTLink domain with GPU-backed storage:
+        // utilize all kNumIssueWarps across every SM directly (1 entry per warp), bypassing Proxy completely.
+        if (storage_lsa_ptrs != nullptr && num_nvl_ranks == kNumRDMAPeers * kNumRanksPerRDMAPeer) {
+            EP_STATIC_ASSERT(engram_layout_t::kNumHiddenBytes % sizeof(float4) == 0, "Engram hidden bytes must be 16B-aligned");
+            constexpr int kNumVecs = engram_layout_t::kNumHiddenBytes / static_cast<int>(sizeof(float4));
+            const int num_entries = num_tokens * kNumEntriesPerToken;
+            #pragma unroll
+            for (int layer_idx = 0; layer_idx < kNumLayers; ++layer_idx) {
+                const int num_entries_per_rank = engram_layout_t::get_num_entries(layer_idx);
+                const int* layer_indices = indices + layer_idx * num_entries;
+                for (int entry_idx = issue_warp_idx; entry_idx < num_entries; entry_idx += kNumIssueWarps) {
+                    const int global_idx = __ldg(layer_indices + entry_idx);
+                    if (global_idx < 0)
+                        continue;
+                    const int peer_nvl_idx = global_idx / num_entries_per_rank;
+                    const int local_entry_idx = global_idx % num_entries_per_rank;
+                    const auto src_byte_offset = engram_layout_t::get_storage_byte_offset(layer_idx, local_entry_idx);
+                    const auto dst_byte_offset = engram_layout_t::get_recv_byte_offset(
+                        layer_idx, entry_idx, kNumMaxTokens);
+                    const auto* __restrict__ src_ptr = reinterpret_cast<const float4*>(
+                        static_cast<const uint8_t*>(storage_lsa_ptrs[peer_nvl_idx]) + src_byte_offset);
+                    auto* __restrict__ dst_ptr = reinterpret_cast<float4*>(
+                        static_cast<uint8_t*>(fetched) + dst_byte_offset);
+                    #pragma unroll
+                    for (int v = lane_idx; v < kNumVecs; v += kWarpSize)
+                        dst_ptr[v] = src_ptr[v];
+                }
+            }
+            return;
+        }
+#endif
         const auto num_token_tiles = math::ceil_div(num_tokens, kWarpSize);
         const auto issue_layout = EngramIssueWarpLayout<
             kNumRDMAPeers, kNumQPs, kNumIssueWarps>(issue_warp_idx);
@@ -111,6 +160,57 @@ engram_fetch_impl(
                 num_issued_requests += batch_size;
                 const auto options = rings_doorbell ? ncclGinOptFlagsDefault : ncclGinOptFlagsAggregateRequests;
 
+#if USE_MUSA
+                const int local_node_begin = (rank_idx / num_nvl_ranks) * num_nvl_ranks;
+                const bool peer_is_local_lsa = (storage_lsa_ptrs != nullptr) &&
+                    (rdma_peer_rank >= local_node_begin) &&
+                    (rdma_peer_rank < local_node_begin + num_nvl_ranks);
+                if (peer_is_local_lsa) {
+                    // Direct MTLink/local P2P SM-read copy: 32 lanes cooperate per entry, bypassing MCCL Proxy!
+                    EP_STATIC_ASSERT(engram_layout_t::kNumHiddenBytes % sizeof(float4) == 0, "Engram hidden bytes must be 16B-aligned");
+                    constexpr int kNumVecs = engram_layout_t::kNumHiddenBytes / static_cast<int>(sizeof(float4));
+                    for (int req_i = 0; req_i < batch_size; ++req_i) {
+                        const auto request = warp_pending_requests[pending_head + req_i];
+                        const auto entry_idx = static_cast<int>(request);
+                        const auto global_idx = static_cast<int>(request >> 32);
+                        const auto peer_local_idx = global_idx - peer_global_idx_begin;
+                        const auto intra_peer_rank_idx = peer_local_idx / num_entries_per_rank;
+                        const auto local_entry_idx = peer_local_idx % num_entries_per_rank;
+                        const int peer_nvl_idx = (rdma_peer_rank - local_node_begin) + intra_peer_rank_idx;
+                        const auto src_byte_offset = engram_layout_t::get_storage_byte_offset(layer_idx, local_entry_idx);
+                        const auto dst_byte_offset = engram_layout_t::get_recv_byte_offset(
+                            layer_idx, entry_idx, kNumMaxTokens);
+                        const auto* __restrict__ src_ptr = reinterpret_cast<const float4*>(
+                            static_cast<const uint8_t*>(storage_lsa_ptrs[peer_nvl_idx]) + src_byte_offset);
+                        auto* __restrict__ dst_ptr = reinterpret_cast<float4*>(
+                            static_cast<uint8_t*>(fetched) + dst_byte_offset);
+                        #pragma unroll
+                        for (int v = lane_idx; v < kNumVecs; v += kWarpSize)
+                            dst_ptr[v] = src_ptr[v];
+                    }
+                } else if (ptx::elect_one_sync()) {
+                    // Remote RDMA peer over MUSA RMA_IB_PROXY: issue sequentially from elected lane
+                    // to avoid SIMT lockstep deadlock inside postGfd credit wait.
+                    for (int req_i = 0; req_i < batch_size; ++req_i) {
+                        const auto request = warp_pending_requests[pending_head + req_i];
+                        const auto entry_idx = static_cast<int>(request);
+                        const auto global_idx = static_cast<int>(request >> 32);
+                        const auto peer_local_idx = global_idx - peer_global_idx_begin;
+                        const auto intra_peer_rank_idx = peer_local_idx / num_entries_per_rank;
+                        const auto local_entry_idx = peer_local_idx % num_entries_per_rank;
+                        const auto src_byte_offset = engram_layout_t::get_storage_byte_offset(layer_idx, local_entry_idx) +
+                            (storage_base_offset > 0 ? (storage_base_offset + static_cast<int64_t>(intra_peer_rank_idx) * storage_stride_bytes) : 0);
+                        const auto dst_byte_offset = engram_layout_t::get_recv_byte_offset(
+                            layer_idx, entry_idx, kNumMaxTokens);
+                        gin.get<ncclTeamTagWorld, ncclCoopThread, ncclGin_SegmentMixed>(
+                            storage_windows[intra_peer_rank_idx], src_byte_offset,
+                            nccl_window, gin.get_sym_offset(math::advance_ptr(fetched, dst_byte_offset)),
+                            engram_layout_t::kNumHiddenBytes,
+                            rdma_peer_rank,
+                            options);
+                    }
+                }
+#else
                 if (lane_idx < batch_size) {
                     const auto request = warp_pending_requests[pending_head + lane_idx];
                     const auto entry_idx = static_cast<int>(request);
@@ -128,6 +228,7 @@ engram_fetch_impl(
                         rdma_peer_rank,
                         options);
                 }
+#endif
             };
 
             for (int token_tile_idx = issue_layout.peer_warp_idx;
@@ -167,10 +268,18 @@ engram_fetch_impl(
 
             if (num_pending_requests > 0) {
                 issue_batch(num_pending_requests, true);
-                __syncwarp();
             }
+            __syncwarp();
 
+#if USE_MUSA
+            const int flush_local_begin = (rank_idx / num_nvl_ranks) * num_nvl_ranks;
+            const bool skip_flush = (storage_lsa_ptrs != nullptr) &&
+                (rdma_peer_rank >= flush_local_begin) &&
+                (rdma_peer_rank < flush_local_begin + num_nvl_ranks);
+            if (!skip_flush && ptx::elect_one_sync()) {
+#else
             if (ptx::elect_one_sync()) {
+#endif
                 auto* issue_counter = workspace.get_issue_counter_ptr(
                     layer_idx, issue_layout.peer_context_idx);
                 const auto request_ptr =
@@ -178,19 +287,20 @@ engram_fetch_impl(
                 if (num_active_peer_context_warps == 1) {
                     gin.flush_async<ncclTeamTagWorld, ncclCoopThread>(rdma_peer_rank, request_ptr);
                 } else {
-                    cuda::atomic_ref<uint32_t, cuda::thread_scope_device> num_arrivals(*issue_counter);
+                    gpu_atomic::atomic_ref<uint32_t, gpu_atomic::thread_scope_device> num_arrivals(*issue_counter);
 
                     // Publish this issue warp's last_issued_get update. The last warp
                     // alone acquires all earlier arrivals before flushing the QP.
-                    const auto arrival_idx = num_arrivals.fetch_add(1, cuda::memory_order_release);
+                    const auto arrival_idx = num_arrivals.fetch_add(1, gpu_atomic::memory_order_release);
                     if (arrival_idx + 1 == num_active_peer_context_warps) {
-                        ptx::fence_acquire_gpu();
+                        gpu_atomic::atomic_thread_fence(gpu_atomic::memory_order_acquire,
+                                                        gpu_atomic::thread_scope_device);
                         gin.flush_async<ncclTeamTagWorld, ncclCoopThread>(
                             rdma_peer_rank, request_ptr);
-                        ptx::st_relaxed_gpu(issue_counter, 0u);
+                        num_arrivals.store(0u, gpu_atomic::memory_order_release);
                     } else if (layer_idx + 1 < kNumLayers) {
                         comm::timeout_while<kNumTimeoutCycles>([&](const bool& is_last_check) {
-                            if (ptx::ld_volatile<uint32_t>(issue_counter) == 0)
+                            if (num_arrivals.load(gpu_atomic::memory_order_acquire) == 0)
                                 return true;
 
                             if (is_last_check) {
@@ -207,8 +317,8 @@ engram_fetch_impl(
         }
     } else if constexpr (kNumSFPacks > 0) {
         constexpr int kNumPacksPerVec = sizeof(uint64_t) / sizeof(sf_pack_t);
-        constexpr int kNumVecs = kNumSFPacks / kNumPacksPerVec;
-        EP_STATIC_ASSERT(kNumSFPacks % kNumPacksPerVec == 0, "Invalid number of SF packs");
+        constexpr bool kUseVecLoad = (kNumSFPacks % kNumPacksPerVec == 0);
+        constexpr int kNumVecs = kUseVecLoad ? (kNumSFPacks / kNumPacksPerVec) : 1;
 
         const auto sf_warp_idx = sm_idx * kNumSFWarpsPerSM + warp_idx - kNumIssueWarpsPerSM;
         const auto num_entries = num_tokens * kNumEntriesPerToken;
@@ -222,33 +332,44 @@ engram_fetch_impl(
             const auto sf_row_idx = engram_layout_t::get_sf_row_idx(layer_idx, global_idx);
             const auto sf_shard_idx = engram_layout_t::get_sf_shard_idx(layer_idx, global_idx);
             const auto* sf_shard = gin.get_sym_ptr<ncclTeamTagLsa>(const_cast<sf_pack_t*>(sf_shards), sf_shard_idx);
-            const auto* src = reinterpret_cast<const uint64_t*>(sf_shard + sf_row_idx * kNumSFPacks);
-
-            uint64_t values[kNumVecs];
-            #pragma unroll
-            for (int i = 0; i < kNumVecs; ++ i)
-                values[i] = __ldg(src + i);
+            const auto* src_packs = sf_shard + sf_row_idx * kNumSFPacks;
 
             auto* dst = fetched_sf + layer_idx * sf_layer_stride +
                 (entry_idx / kNumEntriesPerToken) * sf_token_stride +
                 (entry_idx % kNumEntriesPerToken) * kNumSFPacks * sf_hidden_stride;
-            #pragma unroll
-            for (int i = 0; i < kNumVecs; ++ i) {
+            if constexpr (kUseVecLoad) {
+                const auto* src = reinterpret_cast<const uint64_t*>(src_packs);
+                uint64_t values[kNumVecs];
                 #pragma unroll
-                for (int j = 0; j < kNumPacksPerVec; ++ j)
-                    dst[(i * kNumPacksPerVec + j) * sf_hidden_stride] = reinterpret_cast<const sf_pack_t*>(&values[i])[j];
+                for (int i = 0; i < kNumVecs; ++ i)
+                    values[i] = __ldg(src + i);
+                #pragma unroll
+                for (int i = 0; i < kNumVecs; ++ i) {
+                    #pragma unroll
+                    for (int j = 0; j < kNumPacksPerVec; ++ j)
+                        dst[(i * kNumPacksPerVec + j) * sf_hidden_stride] = reinterpret_cast<const sf_pack_t*>(&values[i])[j];
+                }
+            } else {
+                const auto* src_u32 = reinterpret_cast<const uint32_t*>(src_packs);
+                #pragma unroll
+                for (int i = 0; i < kNumSFPacks; ++ i) {
+                    const uint32_t val = __ldg(src_u32 + i);
+                    dst[i * sf_hidden_stride] = *reinterpret_cast<const sf_pack_t*>(&val);
+                }
             }
         };
 
-        #pragma unroll
-        for (int layer_idx = 0; layer_idx < kNumLayers; ++layer_idx) {
-            const auto num_token_tiles = math::ceil_div(num_tokens, kWarpSize);
-            for (int i = sf_warp_idx; i < kNumEntriesPerToken * num_token_tiles; i += kNumSFWarps) {
-                const auto entry_slot_idx = i / num_token_tiles;
-                const auto token_tile_idx = i % num_token_tiles;
-                const auto token_idx = token_tile_idx * kWarpSize + lane_idx;
-                if (token_idx < num_tokens)
-                    copy_sf_entry(layer_idx, token_idx * kNumEntriesPerToken + entry_slot_idx);
+        const uint32_t num_token_tiles = static_cast<uint32_t>(math::ceil_div(num_tokens, kWarpSize));
+        const uint32_t total_sf_tiles = static_cast<uint32_t>(kNumEntriesPerToken) * num_token_tiles;
+        for (uint32_t i = static_cast<uint32_t>(sf_warp_idx); i < total_sf_tiles; i += static_cast<uint32_t>(kNumSFWarps)) {
+            const int entry_slot_idx = static_cast<int>(i / num_token_tiles);
+            const int token_tile_idx = static_cast<int>(i % num_token_tiles);
+            const int token_idx = token_tile_idx * kWarpSize + lane_idx;
+            if (token_idx < num_tokens) {
+                const int entry_idx = token_idx * kNumEntriesPerToken + entry_slot_idx;
+                #pragma unroll
+                for (int layer_idx = 0; layer_idx < kNumLayers; ++layer_idx)
+                    copy_sf_entry(layer_idx, entry_idx);
             }
         }
     }

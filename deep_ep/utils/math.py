@@ -80,7 +80,23 @@ def create_grouped_scores(scores: torch.Tensor, group_idx: torch.Tensor, num_gro
 
 
 def hash_tensor(t: torch.Tensor) -> int:
-    return t.view(torch.int).sum().item()
+    # Hash through a flat byte view so tensors whose trailing dimension is not
+    # naturally aligned to int64 (for example KIMI3's 3584 / 512 = 7 FP8
+    # scales) can still participate in the cross-rank consistency check.
+    bytes_view = t.contiguous().view(torch.uint8).flatten()
+    remainder = bytes_view.numel() % 8
+    if remainder:
+        bytes_view = torch.cat(
+            (
+                bytes_view,
+                torch.zeros(
+                    8 - remainder,
+                    dtype=torch.uint8,
+                    device=bytes_view.device,
+                ),
+            )
+        )
+    return bytes_view.view(torch.int64).sum().item()
 
 
 def hash_tensors(*tensors) -> int:

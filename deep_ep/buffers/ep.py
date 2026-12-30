@@ -24,6 +24,14 @@ from ..utils.envs import (
 )
 
 
+def _expanded_expert_ids(expert_starts: torch.Tensor, num_slots: int) -> torch.Tensor:
+    """Map expanded slots with right-insertion semantics using supported MUSA ops."""
+    # Repeated starts represent empty experts; equality belongs to the last such
+    # expert. Keep all comparisons/reduction on device (no bucketize CPU fallback).
+    slots = torch.arange(num_slots, device=expert_starts.device)
+    return (slots.unsqueeze(1) >= expert_starts[1:].unsqueeze(0)).sum(dim=1, dtype=torch.int64)
+
+
 class EPHandle:
     """
     Communication handle returned by `EPBuffer.dispatch`.
@@ -185,8 +193,7 @@ class EPHandle:
             tensor_dim0_after_expand = recv_x.shape[0]
 
             expert_token_idx_start = self.psum_num_recv_tokens_per_expert - self.num_unaligned_recv_tokens_per_expert
-            token_idx2expert_idx = torch.bucketize(torch.arange(tensor_dim0_after_expand, device='cuda'),
-                                                   expert_token_idx_start[1:], right=True, out_int32=False)
+            token_idx2expert_idx = _expanded_expert_ids(expert_token_idx_start, tensor_dim0_after_expand)
             sort_keys_for_expanded_tensors = token_idx2expert_idx * src_token_global_index_max_x2
 
             slots = self.cached_recv_src_metadata_before_sort[:, 2:]    # [num_recv_tokens, topk]
@@ -358,9 +365,9 @@ class EPBuffer(BufferBase):
         self.num_rdma_ranks, self.num_nvlink_ranks = self.get_physical_domain_size()
 
         # Call a barrier to ensure initialization visibility for all peers
-        torch.cuda.synchronize()
-        group.barrier()
-        torch.cuda.synchronize()
+        torch.musa.synchronize()
+        dist.barrier(group=group, device_ids=[torch.musa.current_device()])
+        torch.musa.synchronize()
 
     def destroy(self) -> None:
         """
@@ -420,7 +427,7 @@ class EPBuffer(BufferBase):
     @staticmethod
     def capture() -> EventHandle:
         """
-        Capture a CUDA event on the current stream, i.e. `torch.cuda.current_stream()`.
+        Capture a CUDA event on the current stream, i.e. `torch.musa.current_stream()`.
 
         Returns:
             event_handle: the captured event handle.
@@ -516,7 +523,7 @@ class EPBuffer(BufferBase):
 
         # Calculate SM count
         # NOTES: will try to use more SMs if not overlap with compute
-        num_device_sms = torch.cuda.get_device_properties('cuda').multi_processor_count
+        num_device_sms = torch.musa.get_device_properties('musa').multi_processor_count
         num_sms = num_device_sms  # No traffic, e.g., EP=1
         if bounded_traffic > 0:
             num_sms = max(
@@ -849,7 +856,14 @@ class EPBuffer(BufferBase):
         # Use the bandwidth budget independently of the redundancy mapping: ring traffic
         # or rank skew can hit a link bottleneck before using all of this SM capacity.
         nvlink_gbs = get_nvlink_gbs()
-        return align(math.ceil(max(nvlink_gbs / get_sm_read_gbs(), nvlink_gbs / get_sm_write_gbs())), 2)
+        num_sms = align(math.ceil(max(nvlink_gbs / get_sm_read_gbs(), nvlink_gbs / get_sm_write_gbs())), 2)
+        if hasattr(torch, 'musa'):
+            # On MUSA `get_nvlink_gbs()` reports single-link bandwidth, whereas EPLB traffic
+            # fans out across `(num_nvlink_ranks - 1)` MTLink peers concurrently.
+            num_device_sms = torch.musa.get_device_properties('musa').multi_processor_count
+            musa_min_sms = min(32, align(max(8, 4 * max(1, self.num_nvlink_ranks - 1)), 2))
+            num_sms = min(max(num_sms, musa_min_sms), num_device_sms // 2 * 2)
+        return num_sms
 
     def lb_prefetch_weights(self,
                             redundant_expert_weights: Sequence[torch.Tensor] | torch.Tensor,

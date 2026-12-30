@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cuda_runtime.h>
 #include <functional>
 #include <memory>
@@ -122,11 +123,30 @@ public:
             EP_HOST_ASSERT(num_entries == num_entries_per_layer[i] and storage_hidden == hidden);
             EP_HOST_ASSERT(storage.scalar_type() == torch::kBFloat16 or
                            storage.scalar_type() == torch::kFloat8_e4m3fn);
-            EP_HOST_ASSERT(storage.is_cuda() and storage.is_contiguous());
+            EP_HOST_ASSERT(storage.is_musa() and storage.is_contiguous());
+#if defined(MUSART_VERSION)
+            if (context->use_cpu_rdma_storage) {
+                void* staging = nullptr;
+                CUDA_RUNTIME_CHECK(musaMallocHost(&staging, storage.nbytes()));
+                CUDA_RUNTIME_CHECK(musaMemcpyAsync(
+                    staging,
+                    storage.data_ptr(), storage.nbytes(),
+                    musaMemcpyDeviceToHost, compute_stream));
+                CUDA_RUNTIME_CHECK(musaStreamSynchronize(compute_stream));
+                std::memcpy(storage_ptr, staging, storage.nbytes());
+                CUDA_RUNTIME_CHECK(musaFreeHost(staging));
+            } else {
+                CUDA_RUNTIME_CHECK(cudaMemcpyAsync(
+                    storage_ptr,
+                    storage.data_ptr(), storage.nbytes(),
+                    cudaMemcpyDefault, compute_stream));
+            }
+#else
             CUDA_RUNTIME_CHECK(cudaMemcpyAsync(
                 storage_ptr,
                 storage.data_ptr(), storage.nbytes(),
                 cudaMemcpyDefault, compute_stream));
+#endif
             storage_ptr = math::advance_ptr(storage_ptr, storage.nbytes());
         }
 
@@ -138,7 +158,7 @@ public:
             for (int i = 0; i < num_layers; ++ i) {
                 const auto& sf = sfs->at(i);
                 const auto [num_rows, num_packs] = get_shape<2>(sf);
-                EP_HOST_ASSERT(sf.is_cuda() and sf.is_contiguous() and sf.element_size() == sizeof(sf_pack_t));
+                EP_HOST_ASSERT(sf.is_musa() and sf.is_contiguous() and sf.element_size() == sizeof(sf_pack_t));
                 EP_HOST_ASSERT(num_packs == num_sf_packs);
 
                 const auto num_shard_bytes = sf.nbytes() / context->num_nvl_ranks;
@@ -161,7 +181,7 @@ public:
         const auto fetched_dtype = use_fp8 ? torch::kFloat8_e4m3fn : torch::kBFloat16;
         const auto [num_layers, num_tokens, num_entries_per_token] = get_shape<3>(indices);
         EP_HOST_ASSERT(indices.scalar_type() == torch::kInt);
-        EP_HOST_ASSERT(indices.is_cuda() and indices.is_contiguous());
+        EP_HOST_ASSERT(indices.is_musa() and indices.is_contiguous());
         EP_HOST_ASSERT(num_layers == num_entries_per_layer.size());
         EP_HOST_ASSERT(num_tokens <= num_max_tokens);
 
@@ -213,6 +233,11 @@ public:
         launch_engram_fetch(
             context->dev_comm, context->window,
             context->rdma_storage_windows_gpu,
+            context->rdma_storage_lsa_ptrs_gpu,
+#if defined(MUSART_VERSION)
+            context->rdma_storage_base_offset, context->num_rdma_storage_bytes,
+#endif
+            context->rank_idx, context->num_nvl_ranks,
             context->buffer,
             context->workspace,
             indices.data_ptr<int>(),
@@ -234,12 +259,21 @@ public:
         std::vector<std::function<pybind11::object()>> hooks;
         for (int i = 0; i < num_layers; ++ i) {
             hooks.emplace_back([=, this]() -> pybind11::object {
+                const bool has_local_lsa = context->rdma_storage_lsa_ptrs_gpu != nullptr;
+                const int local_peer_begin = has_local_lsa
+                    ? ((context->rank_idx / context->num_nvl_ranks) * context->num_nvl_ranks) / context->gin_min_stride
+                    : -1;
+                const int local_peer_end = has_local_lsa
+                    ? local_peer_begin + context->num_nvl_ranks / context->gin_min_stride
+                    : -1;
                 launch_engram_fetch_wait(
                     static_cast<ncclGinRequest_t*>(last_gin_requests[i].data_ptr()),
                     context->dev_comm,
                     context->window,
                     num_rdma_peers,
                     num_active_gin_contexts,
+                    local_peer_begin,
+                    local_peer_end,
                     at::cuda::getCurrentCUDAStream()
                 );
                 return use_fp8 ? pybind11::make_tuple(fetched[i], fetched_sf[i]) : pybind11::cast(fetched[i]);

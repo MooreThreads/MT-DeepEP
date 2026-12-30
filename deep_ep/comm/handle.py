@@ -1,3 +1,4 @@
+import atexit
 import os
 import time
 from typing import Any, Optional, Tuple
@@ -22,11 +23,21 @@ class NCCLCommHandle:
     def __init__(self, nccl_comm: int, managed: bool):
         self.nccl_comm = nccl_comm
         self.managed = managed
-        self.destroy = _C.destroy_nccl_comm
+        self.destroyed = False
+
+    def destroy(self) -> None:
+        if not self.managed or self.destroyed:
+            return
+        self.destroyed = True
+        _C.destroy_nccl_comm(self.nccl_comm)
 
     def __del__(self):
-        if self.managed:
-            self.destroy(self.nccl_comm)
+        try:
+            self.destroy()
+        except Exception:
+            # Interpreter shutdown may already have invalidated MUSA/NCCL.
+            # Explicit callers still observe errors from destroy().
+            pass
 
     def get(self) -> int:
         """
@@ -60,8 +71,10 @@ def get_nccl_comm_handle(group: dist.ProcessGroup, force_new_comm: bool = False)
         return _storage[group]
 
     # New PyTorch has such API
-    backend = group._get_backend(torch.device('cuda'))
-    if not force_new_comm and hasattr(backend, '_comm_ptr') and int(os.getenv('EP_REUSE_NCCL_COMM', '1')):
+    backend = group._get_backend(torch.device('musa'))
+    # MCCL 2.32.3 exhibits SIGTRAP / gin_host.cc errors when mixing GIN with a reused ProcessGroupMCCL comm;
+    # default to a dedicated DeepEP-managed comm unless EP_REUSE_NCCL_COMM=1 is explicitly requested.
+    if not force_new_comm and hasattr(backend, '_comm_ptr') and int(os.getenv('EP_REUSE_NCCL_COMM', '0')):
         _storage[group] = NCCLCommHandle(backend._comm_ptr(), False)
         return _storage[group]
 
@@ -98,6 +111,10 @@ def get_logical_domain_size(group_or_buffer: Any,
 def destroy_all_managed_nccl_comm() -> None:
     """
     Destroy all cached NCCL communicator handles and clear the cache.
-
     """
+    for handle in list(_storage.values()):
+        handle.destroy()
     _storage.clear()
+
+
+atexit.register(destroy_all_managed_nccl_comm)

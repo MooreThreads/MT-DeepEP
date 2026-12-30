@@ -241,12 +241,17 @@ class BucketBuffer(BufferBase):
         if op == 'reduce_scatter':
             # NVLink
             if num_rdma_ranks == 1 and num_nvl_ranks > 1:
+                if hasattr(torch, 'musa') and torch.musa.is_available():
+                    # Without hardware multimem, SMs read all (num_nvl_ranks - 1) peers over MTLink.
+                    return align(min(32, max(6, (num_nvl_ranks - 1) * 4)), 2)
                 dst_gbs = get_nvlink_gbs() / num_nvl_ranks
                 num_sms = max(dst_gbs / get_sm_read_gbs(), dst_gbs / get_sm_write_gbs())
                 return align(max(6, math.ceil(num_sms)), 2)
 
             # Hybrid
             if num_nvl_ranks > 1 and num_rdma_ranks > 1:
+                if hasattr(torch, 'musa') and torch.musa.is_available():
+                    return align(min(32, max(16, (num_nvl_ranks - 1) * 4 + 4)), 2)
                 dst_gbs = min(get_nvlink_gbs() / num_nvl_ranks,
                               get_rdma_gbs() * num_rdma_ranks / (num_rdma_ranks - 1))
                 # Multimem and local reduction each require one read and one write.
@@ -256,6 +261,8 @@ class BucketBuffer(BufferBase):
 
             # RDMA
             if num_nvl_ranks == 1 and num_rdma_ranks > 1:
+                if hasattr(torch, 'musa') and torch.musa.is_available():
+                    return align(min(32, max(16, num_rdma_ranks * 12)), 2)
                 algorithm_gbs = get_rdma_gbs() * num_rdma_ranks / (num_rdma_ranks - 1)
                 num_sms = max(algorithm_gbs / get_sm_read_gbs(),
                               algorithm_gbs / num_rdma_ranks / get_sm_write_gbs())
@@ -264,6 +271,8 @@ class BucketBuffer(BufferBase):
         if op == 'all_reduce':
             # Hybrid
             if num_rdma_ranks > 1 and num_nvl_ranks > 1:
+                if hasattr(torch, 'musa') and torch.musa.is_available():
+                    return align(min(32, max(16, (num_nvl_ranks - 1) * 4 + 4)), 2)
                 dst_gbs = min(get_nvlink_gbs() / num_nvl_ranks,
                               get_rdma_gbs() * num_rdma_ranks / (2 * (num_rdma_ranks - 1)))
                 # Multimem reduction, RDMA reduction and broadcast each require one read and one write.
@@ -273,12 +282,16 @@ class BucketBuffer(BufferBase):
 
             # NVLink
             if num_rdma_ranks == 1 and num_nvl_ranks > 1:
+                if hasattr(torch, 'musa') and torch.musa.is_available():
+                    return align(min(32, max(6, (num_nvl_ranks - 1) * 4)), 2)
                 dst_gbs = get_nvlink_gbs() / num_nvl_ranks
                 num_sms = max(dst_gbs / get_sm_read_gbs(), dst_gbs / get_sm_write_gbs())
                 return align(max(4, math.ceil(num_sms)), 2)
 
             # RDMA
             if num_nvl_ranks == 1 and num_rdma_ranks > 1:
+                if hasattr(torch, 'musa') and torch.musa.is_available():
+                    return 16
                 rdma_gbs = get_rdma_gbs()
                 # Local reduction requires one read and one write
                 num_sms = max(rdma_gbs / 2 / get_sm_read_gbs(),

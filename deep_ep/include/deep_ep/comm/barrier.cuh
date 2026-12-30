@@ -85,6 +85,60 @@ __device__ __forceinline__ std::pair<int, ncclGinResourceSharingMode> get_qp_mod
     }
 }
 
+// MUSA kernels use one resident CTA per requested SM; signal storage belongs to BufferBase.
+template <int64_t kNumTimeoutCycles>
+__forceinline__ __device__ void local_grid_barrier(layout::BarrierSignals& signals) {
+#if USE_MUSA
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        auto* counter = &signals.grid_counter;
+        auto* phase_ptr = &signals.grid_phase;
+        const auto phase = ptx::ld_volatile<int>(phase_ptr);
+        __threadfence_system();
+        if (atomicAdd(counter, 1) == gridDim.x - 1) {
+            atomicExch(counter, 0);
+            __threadfence_system();
+            atomicAdd(phase_ptr, 1);
+        } else {
+            timeout_while<kNumTimeoutCycles>([=](const bool&) {
+                if (ptx::ld_volatile<int>(phase_ptr) != phase)
+                    return true;
+                const auto wait_start = clock64();
+                while (clock64() - wait_start < 256) {}
+                return false;
+            });
+        }
+    }
+    __syncthreads();
+#else
+    cooperative_groups::this_grid().sync();
+#endif
+}
+
+#if USE_MUSA
+template <int64_t kNumTimeoutCycles>
+__forceinline__ __device__ void nvlink_barrier_warp(
+    const NCCLGin& gin, layout::BarrierSignals& signals, const int nvl_n, const int lane_idx) {
+    const auto counter_ptr = signals.get_nvl_barrier_counter_ptr();
+    const int status = ptx::ld_volatile<int>(counter_ptr) & 3;
+    const int phase = status & 1, sign = status >> 1;
+    const auto signal_ptr = signals.get_nvl_barrier_signal_ptr(phase);
+    for (int i = lane_idx; i < nvl_n; i += 32) {
+        const auto dst_ptr = gin.get_sym_ptr<ncclTeamTagLsa>(signal_ptr, i);
+        ptx::red_add_rel_sys(dst_ptr, sign ? -1 : 1);
+    }
+    __syncwarp();
+    if (lane_idx == 0)
+        atomicAdd(counter_ptr, 1);
+    __syncwarp();
+    const auto target = sign ? 0 : nvl_n;
+    timeout_while<kNumTimeoutCycles>(lane_idx == 0, [=](const bool&) {
+        return ptx::ld_acquire_sys<int>(signal_ptr) == target;
+    });
+    __syncwarp();
+}
+#endif
+
 template <int kNumRanks, int kNumSMs, int kNumThreads, int64_t kNumTimeoutCycles, int kTag = kDeviceBarrierTag>
 __forceinline__ __device__ void nvlink_barrier_wo_local_sync(
     const NCCLGin& gin,
@@ -96,7 +150,11 @@ __forceinline__ __device__ void nvlink_barrier_wo_local_sync(
 
     // Read the current barrier phase first
     const auto counter_ptr = signals.get_nvl_barrier_counter_ptr();
+#if USE_MUSA
+    const int status = ptx::ld_volatile<int>(counter_ptr) & 3;
+#else
     const int status = static_cast<int>((*counter_ptr) & 3);
+#endif
     const int phase = status & 1, sign = status >> 1;
     const auto signal_ptr = signals.get_nvl_barrier_signal_ptr(phase);
 
@@ -136,6 +194,7 @@ template <int kNumRanks, int kNumSMs, int kNumThreads, int kNumQPs, int64_t kNum
           int kNumWarps = kNumThreads / 32>
 __forceinline__ __device__ void gin_barrier_wo_local_sync(
     const NCCLGin& gin,
+    layout::BarrierSignals& signals,
     const int& scaleout_rank_idx, const int& scaleup_rank_idx,
     const int& sm_idx, const int& thread_idx) {
     const auto& nccl_dev_comm = gin.nccl_dev_comm;
@@ -155,12 +214,35 @@ __forceinline__ __device__ void gin_barrier_wo_local_sync(
             ptx::fence_acq_rel_sys();
 
         // NOTES: we can not use `kNumSMs` to judge, as maybe only part of the SMs will call this function
-        (gridDim.x > 1) ? cooperative_groups::this_grid().sync() : __syncthreads();
+        (gridDim.x > 1) ? local_grid_barrier<kNumTimeoutCycles>(signals) : __syncthreads();
     }
 
     if (sm_idx == 0) {
-        // Use QP 0 to do barrier: signal slot `rank_idx` on every rank, then wait for every rank's slot
         const NCCLGin barrier_gin(nccl_dev_comm, gin.nccl_window, 0, NCCL_GIN_RESOURCE_SHARING_CTA);
+#if USE_MUSA
+        if constexpr (std::is_same_v<team_t, ncclTeamTagWorld> and kNumWarps >= 2) {
+            const int nvl_n = barrier_gin.team_lsa.nRanks;
+            if (nvl_n > 1 and nvl_n < kNumRanks) {
+                const int warp_in_cta = thread_idx / 32;
+                const int lane = thread_idx & 31;
+                if (warp_in_cta == 0) {
+                    nvlink_barrier_warp<kNumTimeoutCycles>(barrier_gin, signals, nvl_n, lane);
+                } else if (warp_in_cta == 1) {
+                    for (int i = lane; i < kNumRanks; i += 32) {
+                        if (not barrier_gin.is_nvlink_accessible<ncclTeamTagWorld>(i))
+                            barrier_gin.signal<ncclTeamTagWorld>(i, ncclGin_SignalInc{static_cast<ncclGinSignal_t>(rank_idx)});
+                    }
+                    for (int i = lane; i < kNumRanks; i += 32) {
+                        if (not barrier_gin.is_nvlink_accessible<ncclTeamTagWorld>(i))
+                            barrier_gin.wait_signal<ncclTeamTagWorld, kNumTimeoutCycles>(i, rank_idx);
+                    }
+                }
+                __syncthreads();
+                return;
+            }
+        }
+#endif
+        // Use QP 0 to do barrier: signal slot `rank_idx` on every rank, then wait for every rank's slot
         for (int i = thread_idx; i < kNumRanks; i += kNumThreads)
             barrier_gin.signal<team_t>(i, ncclGin_SignalInc{static_cast<ncclGinSignal_t>(rank_idx)});
         for (int i = thread_idx; i < kNumRanks; i += kNumThreads)
@@ -179,7 +261,7 @@ __forceinline__ __device__ void scaleup_barrier_wo_local_sync(
             gin, signals, rank_idx, sm_idx, thread_idx);
     } else {
         gin_barrier_wo_local_sync<kNumRanks, kNumSMs, kNumThreads, kNumQPs, kNumTimeoutCycles, ncclTeamTagWorld, kTag, kFlushStores>(
-            gin, 1, rank_idx, sm_idx, thread_idx);
+            gin, signals, 1, rank_idx, sm_idx, thread_idx);
     }
 }
 
@@ -187,10 +269,11 @@ template <int kNumRanks, int kNumSMs, int kNumThreads, int kNumQPs, int64_t kNum
           bool kFlushStores = true>
 __forceinline__ __device__ void scaleout_barrier_wo_local_sync(
     const NCCLGin& gin,
+    layout::BarrierSignals& signals,
     const int& scaleout_rank_idx, const int& scaleup_rank_idx,
     const int& sm_idx, const int& thread_idx) {
     gin_barrier_wo_local_sync<kNumRanks, kNumSMs, kNumThreads, kNumQPs, kNumTimeoutCycles, ncclTeamTagRail, kTag, kFlushStores>(
-        gin, scaleout_rank_idx, scaleup_rank_idx, sm_idx, thread_idx);
+        gin, signals, scaleout_rank_idx, scaleup_rank_idx, sm_idx, thread_idx);
 }
 
 template <bool kIsScaleupNVLink,
@@ -204,15 +287,17 @@ __forceinline__ __device__ void gpu_barrier(const NCCLGin& gin,
                                             const int& sm_idx, const int& thread_idx,
                                             bool do_scaleout = true, bool do_scaleup = true) {
     // A general TMA store wait to prevent proxy memory issues
+#if 0
     if constexpr (kFlushStores) {
         ptx::tma_store_commit();
         ptx::tma_store_wait();
         __syncwarp();
     }
+#endif
 
     // All the SMs should wait
     if constexpr (kSyncAtStart) {
-        cooperative_groups::this_grid().sync();
+        local_grid_barrier<kNumTimeoutCycles>(signals);
     } else {
         EP_STATIC_ASSERT(not kFlushStores, "No data to be flushed");
     }
@@ -230,11 +315,11 @@ __forceinline__ __device__ void gpu_barrier(const NCCLGin& gin,
             // We need an extra grid sync, as the scaleout barrier will do a sync after flush, before the barrier
             // NOTES: this is kind of hacky
             if constexpr (kFlushStores) 
-                cooperative_groups::this_grid().sync();
+                local_grid_barrier<kNumTimeoutCycles>(signals);
         } else {
             // The remaining SMs do the scaleout barrier
             scaleout_barrier_wo_local_sync<kNumScaleoutRanks, kNumSMs - 1, kNumThreads, kNumQPs, kNumTimeoutCycles, kTag, kFlushStores>(
-                gin, scaleout_rank_idx, scaleup_rank_idx, sm_idx - 1, thread_idx);
+                gin, signals, scaleout_rank_idx, scaleup_rank_idx, sm_idx - 1, thread_idx);
         }
     } else if (do_scaleup) {
         // Scaleup only
@@ -243,12 +328,12 @@ __forceinline__ __device__ void gpu_barrier(const NCCLGin& gin,
     } else if (do_scaleout) {
         // Scaleout only
         scaleout_barrier_wo_local_sync<kNumScaleoutRanks, kNumSMs, kNumThreads, kNumQPs, kNumTimeoutCycles, kTag, kFlushStores>(
-            gin, scaleout_rank_idx, scaleup_rank_idx, sm_idx, thread_idx);
+            gin, signals, scaleout_rank_idx, scaleup_rank_idx, sm_idx, thread_idx);
     }
 
     // All the SMs should wait
     if constexpr (kSyncAtEnd)
-        cooperative_groups::this_grid().sync();
+        local_grid_barrier<kNumTimeoutCycles>(signals);
 }
 
 }  // namespace deep_ep::comm

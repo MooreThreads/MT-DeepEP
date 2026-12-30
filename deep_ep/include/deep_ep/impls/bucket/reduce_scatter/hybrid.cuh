@@ -26,7 +26,11 @@ hybrid_reduce_scatter(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t wind
                       const __grid_constant__ comm::BucketList buckets) {
     // Check slots
     // Chunk indices fit in int for every supported workspace size.
+#if USE_MUSA
+    constexpr int kNumChunkBytes = (kNumRDMARanks <= 8 ? 128 : 64) * 1024;
+#else
     constexpr int kNumChunkBytes = 32 * 1024;
+#endif
     constexpr int kNumIssueChunksPerBatch = 2;
     constexpr int kNumSlotsPerRank = layout::ChunkStorage::kNumBytes / kNumChunkBytes / kNumRDMARanks;
     EP_STATIC_ASSERT(kNumSlotsPerRank > 0, "Insufficient chunk storage for hybrid reduce-scatter");
@@ -73,11 +77,21 @@ hybrid_reduce_scatter(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t wind
     const comm::NCCLGin gin(nccl_dev_comm, window, qp_idx, sharing_mode);
 
     // Shared memory and mbarriers
+#if USE_MUSA
+    if (thread_idx == 0) {
+        for (int group = 0; group < kNumMultimemGroups; ++group) {
+            __musa::async_barrier barrier(kMultimemBarrierBaseIdx + group);
+            barrier.init_arrival((kNumMultimemThreadsPerGroup + 32) / 32);
+        }
+    }
+    __syncthreads_lm();
+#else
     extern __shared__ __align__(kNumTMAAlignmentBytes) int8_t smem[];
     __shared__ __align__(8) uint64_t mbarriers[kNumReduceWarps];
     if (thread_idx < kNumReduceWarps)
         ptx::mbarrier_init_with_fence(reinterpret_cast<ptx::mbarrier*>(mbarriers + thread_idx), 1);
     __syncthreads();
+#endif
 
     auto& workspace = *static_cast<layout::BucketWorkspace*>(workspace_ptr);
     auto& bucket_signals = workspace.signals[kContextIdx];
@@ -107,6 +121,19 @@ hybrid_reduce_scatter(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t wind
         const int multimem_group_idx = warp_idx / kNumMultimemWarpsPerGroup;
         const int multimem_thread_idx = warp_idx % kNumMultimemWarpsPerGroup * 32 + lane_idx;
 
+#if USE_MUSA
+        const uint8_t* peer_bases[kNumNVLRanks];
+        peer_bases[0] = static_cast<const uint8_t*>(buffer);
+        #pragma unroll
+        for (int p = 0; p < kNumNVLRanks - 1; ++p) {
+            const int offset = 1 + ((sm_idx + p) % (kNumNVLRanks - 1));
+            const int peer = (nvl_rank_idx + offset) % kNumNVLRanks;
+            peer_bases[1 + p] = static_cast<const uint8_t*>(
+                gin.get_sym_ptr<ncclTeamTagLsa>(buffer, peer));
+        }
+        const int mm_warp_in_group = warp_idx % kNumMultimemWarpsPerGroup;
+#endif
+
         // NOTES: must visit the same chunk sequence as the paired issue warp
         auto iterator = layout::ChunkIterator<kNumChunkBytes, kNumGlobalMultimemGroups>(num_buckets, buckets, sm_idx * kNumMultimemGroups + multimem_group_idx);
         while (iterator.next()) {
@@ -119,6 +146,47 @@ hybrid_reduce_scatter(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t wind
                     const auto dst_rdma_rank_idx = (rdma_rank_idx + peer_begin + i) % kNumRDMARanks;
                     const auto dst_rank_idx = dst_rdma_rank_idx * kNumNVLRanks + nvl_rank_idx;
                     const auto src_offset = iterator.bucket.offset + dst_rank_idx * iterator.bucket.num_bytes + iterator.chunk_offset_in_bucket;
+#if USE_MUSA
+                    constexpr int kUnroll = 2;
+                    constexpr int kChunkVecs = 32 * kUnroll;
+                    const int num_vecs = iterator.num_chunk_bytes / static_cast<int>(sizeof(float4));
+                    auto* __restrict__ dst = math::advance_ptr<float4>(buffer, src_offset);
+                    const float4* peer_ptrs[kNumNVLRanks];
+                    #pragma unroll
+                    for (int p = 0; p < kNumNVLRanks; ++p)
+                        peer_ptrs[p] = reinterpret_cast<const float4*>(peer_bases[p] + src_offset);
+
+                    const int num_full = num_vecs / kChunkVecs;
+                    for (int c = mm_warp_in_group; c < num_full; c += kNumMultimemWarpsPerGroup) {
+                        const int base = c * kChunkVecs + lane_idx;
+                        float4 acc[kUnroll];
+                        #pragma unroll
+                        for (int u = 0; u < kUnroll; ++u)
+                            acc[u] = peer_ptrs[0][base + u * 32];
+                        #pragma unroll
+                        for (int p = 1; p < kNumNVLRanks; ++p) {
+                            const float4* __restrict__ sp = peer_ptrs[p] + base;
+                            float4 tmp[kUnroll];
+                            #pragma unroll
+                            for (int u = 0; u < kUnroll; ++u)
+                                tmp[u] = sp[u * 32];
+                            #pragma unroll
+                            for (int u = 0; u < kUnroll; ++u)
+                                acc[u] = ptx::fadd4(acc[u], tmp[u]);
+                        }
+                        #pragma unroll
+                        for (int u = 0; u < kUnroll; ++u)
+                            dst[base + u * 32] = kWithScale ? ptx::fmul4(acc[u], scale) : acc[u];
+                    }
+                    const int tail_start = num_full * kChunkVecs;
+                    for (int idx = tail_start + multimem_thread_idx; idx < num_vecs; idx += kNumMultimemThreadsPerGroup) {
+                        float4 acc = peer_ptrs[0][idx];
+                        #pragma unroll
+                        for (int p = 1; p < kNumNVLRanks; ++p)
+                            acc = ptx::fadd4(acc, peer_ptrs[p][idx]);
+                        dst[idx] = kWithScale ? ptx::fmul4(acc, scale) : acc;
+                    }
+#else
                     const auto src_multimem_ptr = math::advance_ptr<const float4>(buffer_multimem, src_offset);
                     const auto src_ptr = math::advance_ptr<float4>(buffer, src_offset);
                     utils::iterate_ld_st<kNumMultimemWarpsPerGroup, 32, 16>(
@@ -130,6 +198,7 @@ hybrid_reduce_scatter(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t wind
                             return kWithScale ? ptx::fmul4(v, scale) : v;
                         },
                         [](float4* ptr, const float4& value, const int& lhs = 1, const int& rhs = 0) { ptx::st_with_gt_pred(ptr, value, lhs, rhs); });
+#endif
                 }
 
                 // Notify issue warps
@@ -201,15 +270,21 @@ hybrid_reduce_scatter(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t wind
         } else {
             // Reduce warps: accumulate remote chunks into the local output
             // Only 1 lane is involved
+#if USE_MUSA
+            {
+#else
             if (ptx::elect_one_sync()) {
+#endif
                 constexpr int kNumGlobalReduceWarps = kNumSMs * kNumReduceWarps;
 
                 const int rank_idx = rdma_rank_idx * kNumNVLRanks + nvl_rank_idx;
                 const int reduce_warp_idx = warp_idx - kNumMultimemWarps - kNumIssueWarps;
+                const auto chunks = layout::ChunkView2D<kNumRDMARanks, kNumSlotsPerRank, kNumChunkBytes>{workspace.chunk_storage};
+#if !USE_MUSA
                 const auto mbarrier_ptr = reinterpret_cast<ptx::mbarrier*>(mbarriers + reduce_warp_idx);
                 const auto smem_ptr = smem + reduce_warp_idx * kNumSmemBytesPerReduceWarp;
-                const auto chunks = layout::ChunkView2D<kNumRDMARanks, kNumSlotsPerRank, kNumChunkBytes>{workspace.chunk_storage};
                 ptx::arrival_phase phase = 0;
+#endif
 
                 auto iterator = layout::ChunkIterator<kNumChunkBytes, kNumGlobalReduceWarps>(num_buckets, buckets, sm_idx * kNumReduceWarps + reduce_warp_idx);
                 while (iterator.next()) {
@@ -225,6 +300,9 @@ hybrid_reduce_scatter(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t wind
                         const auto tail_ptr = signals.get_tail_ptr<kNumSlotsPerRank>(src_rdma_rank_idx, slot_idx);
 
                         // Wait arrival
+#if USE_MUSA
+                        if (ptx::elect_one_sync())
+#endif
                         comm::timeout_while<kNumTimeoutCycles>([=](const bool& is_last_check) {
                             const auto tail = ptx::ld_acquire_sys(tail_ptr);
                             if (tail >= tail_target)
@@ -237,17 +315,35 @@ hybrid_reduce_scatter(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t wind
                             }
                             return false;
                         });
+#if USE_MUSA
+                        __syncwarp();
+#endif
 
                         // No local reduction
                         if (i == 0) {
                             // Release the local generation
+#if USE_MUSA
+                            if (ptx::elect_one_sync())
+#endif
                             ptx::red_add_rel_gpu(head_ptr, 1);
+#if USE_MUSA
+                            __syncwarp();
+#endif
                             continue;
                         }
 
                         // Reduce the remote chunk through shared memory into the output
                         // NOTES: TMA atomic add can ensure deterministic if no other SMs involved
                         const auto recv_buffer_ptr = chunks.get_chunk_ptr(src_rdma_rank_idx, slot_idx);
+#if USE_MUSA
+                        auto* out = reinterpret_cast<float4*>(dst_ptr);
+                        const auto* in = static_cast<const float4*>(recv_buffer_ptr);
+                        for (int vec = lane_idx; vec < iterator.num_chunk_bytes / sizeof(float4); vec += 32) {
+                            const auto packed = __ldcg(reinterpret_cast<const int4*>(in + vec));
+                            out[vec] = ptx::fadd4(out[vec], reinterpret_cast<const float4&>(packed));
+                        }
+                        __syncwarp();
+#else
                         #pragma unroll 1
                         for (int offset = 0; offset < iterator.num_chunk_bytes; offset += kNumSmemBytesPerReduceWarp) {
                             const int num_bytes = min(kNumSmemBytesPerReduceWarp, iterator.num_chunk_bytes - offset);
@@ -261,9 +357,14 @@ hybrid_reduce_scatter(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t wind
                             ptx::tma_store_reduce_add_f32(math::advance_ptr<float>(dst_ptr, offset), smem_ptr, num_bytes);
                             ptx::tma_store_commit();
                         }
+#endif
 
                         // Release the remote ring slot only if a later chunk will reuse it.
-                        if (iterator.chunk_idx < iterator.num_total_chunks - kNumSlotsPerRank) {
+                        if (iterator.chunk_idx < iterator.num_total_chunks - kNumSlotsPerRank
+#if USE_MUSA
+                            and lane_idx == 0
+#endif
+                        ) {
                             gin.signal<ncclTeamTagRail>(
                                 src_rdma_rank_idx,
                                 ncclGin_StrongVASignalAdd {

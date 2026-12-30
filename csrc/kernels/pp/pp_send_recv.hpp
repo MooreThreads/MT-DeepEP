@@ -17,8 +17,10 @@
 
 namespace deep_ep::pp {
 
+constexpr int kNumPPRDMAQPs = 2;
+
 static int get_num_qps(const comm::Context& context) {
-    const auto num_qps = std::min(2, context.num_allocated_qps);
+    const auto num_qps = std::min(kNumPPRDMAQPs, context.num_allocated_qps);
     return num_qps;
 }
 
@@ -29,9 +31,13 @@ static void launch_pp_send(
     const int64_t& num_max_tensor_bytes, const int& num_max_inflight_tensors,
     const int& num_sms,
     const at::cuda::CUDAStream& stream) {
+#if defined(MUSART_VERSION)
+    constexpr int kNumThreads = 128;
+#else
     constexpr int kNumThreads = 32;
+#endif
     const auto num_qps = get_num_qps(context);
-    const auto num_smem_bytes = jit->device.get_num_smem_bytes();
+    const auto num_smem_bytes = 0;
     EP_HOST_ASSERT(num_sms > 0 and num_sms <= jit->device.get_num_sms());
 
     // Compile
@@ -67,9 +73,13 @@ static void launch_pp_recv(
     const int64_t& num_max_tensor_bytes, const int& num_max_inflight_tensors,
     const int& num_sms,
     const at::cuda::CUDAStream& stream) {
+#if defined(MUSART_VERSION)
+    constexpr int kNumThreads = 128;
+#else
     constexpr int kNumThreads = 32;
+#endif
     const auto num_qps = get_num_qps(context);
-    const auto num_smem_bytes = jit->device.get_num_smem_bytes();
+    const auto num_smem_bytes = 0;
     EP_HOST_ASSERT(num_sms > 0 and num_sms <= jit->device.get_num_sms());
 
     // Compile

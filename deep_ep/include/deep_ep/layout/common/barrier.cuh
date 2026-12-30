@@ -11,6 +11,8 @@ namespace deep_ep::layout {
 struct alignas(kNumRDMAAlignmentBytes) BarrierSignals {
     unsigned long long nvl_barrier_counter;
     int nvl_barrier_signals[2];
+    int grid_counter;
+    int grid_phase;
 
     __forceinline__ __device__ __host__ unsigned long long* get_nvl_barrier_counter_ptr() {
         return &nvl_barrier_counter;

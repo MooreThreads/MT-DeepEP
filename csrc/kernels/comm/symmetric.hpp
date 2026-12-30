@@ -4,15 +4,50 @@
 #include <nccl.h>
 
 #include <vector>
+#include <string>
 #include <unistd.h>
+#include <fcntl.h>
 #include <sys/syscall.h>
+#if defined(MUSART_VERSION)
+#include <cstring>
+#include <cerrno>
+#include <linux/memfd.h>
+#include <linux/mempolicy.h>
+#include <sys/mman.h>
+#endif
 #include <deep_ep/common/compiled.cuh>
 #include <deep_ep/common/exception.cuh>
 #include <deep_ep/common/math.cuh>
 
 #include "../../utils/lazy_driver.hpp"
+#if defined(MUSART_VERSION)
+#include "../../utils/system.hpp"
+#endif
 
 namespace deep_ep::symmetric {
+
+#if defined(MUSART_VERSION)
+static void bind_host_numa(void* ptr, const size_t num_bytes, const int numa_idx,
+                           const bool debug) {
+#if defined(SYS_mbind)
+    if (numa_idx < 0)
+        return;
+    constexpr size_t kBitsPerWord = sizeof(unsigned long) * 8;
+    const unsigned long max_node = static_cast<unsigned long>(numa_idx) + 1;
+    std::vector<unsigned long> node_mask((max_node + kBitsPerWord - 1) / kBitsPerWord, 0);
+    node_mask[numa_idx / kBitsPerWord] |= 1UL << (numa_idx % kBitsPerWord);
+    if (syscall(SYS_mbind, ptr, num_bytes, MPOL_BIND, node_mask.data(), max_node, 0) != 0 and debug) {
+        fprintf(stderr, "[EP_DEBUG] host NUMA bind failed ptr=%p bytes=%zu node=%d errno=%d\n",
+                ptr, num_bytes, numa_idx, errno);
+    }
+#else
+    (void)ptr;
+    (void)num_bytes;
+    (void)numa_idx;
+    (void)debug;
+#endif
+}
+#endif
 
 // Shared allocation types: (pid, fd) handle and list of handles from all ranks
 using shared_handle_t = std::pair<int, int>;
@@ -140,17 +175,24 @@ class ElasticSymmetricMemory : public SymmetricMemory {
     int64_t num_rdma_storage_bytes;
     CUmemGenericAllocationHandle gpu_handle = {};
     CUmemGenericAllocationHandle storage_handle = {};
+#if defined(MUSART_VERSION)
+    bool use_cpu_rdma_storage;
+    int cpu_fd = -1;
+#endif
 
 public:
     ElasticSymmetricMemory(const int64_t& num_sym_bytes, const int64_t& num_rdma_storage_bytes,
                            const bool& use_cpu_rdma_storage):
-        num_rdma_storage_bytes(num_rdma_storage_bytes) {
+        num_rdma_storage_bytes(num_rdma_storage_bytes)
+#if defined(MUSART_VERSION)
+        , use_cpu_rdma_storage(use_cpu_rdma_storage)
+#endif
+    {
         EP_HOST_ASSERT(num_sym_bytes > 0 and num_sym_bytes % kNumAllocationAlignmentBytes == 0);
         EP_HOST_ASSERT(num_rdma_storage_bytes > 0 and num_rdma_storage_bytes % kNumAllocationAlignmentBytes == 0);
 
         DeviceContext ctx;
         auto gpu_prop = ctx.gpu_alloc_prop();
-        auto storage_prop = use_cpu_rdma_storage ? ctx.cpu_alloc_prop(true) : ctx.gpu_alloc_prop(true);
 
         this->num_sym_bytes = num_sym_bytes;
         const auto num_allocated_bytes = num_sym_bytes + num_rdma_storage_bytes;
@@ -163,6 +205,32 @@ public:
         cumem_create_with_fallback(&gpu_handle, num_sym_bytes, &gpu_prop);
         CUDA_DRIVER_CHECK(lazy_cuMemMap(addr, num_sym_bytes, 0, gpu_handle, 0));
 
+#if defined(MUSART_VERSION)
+        if (use_cpu_rdma_storage) {
+            set_access(addr, num_sym_bytes, ctx.device_idx);
+            const bool debug = get_env<int>("EP_BUFFER_DEBUG", 0);
+            cpu_fd = static_cast<int>(syscall(SYS_memfd_create, "deep-ep-engram", MFD_CLOEXEC));
+            EP_HOST_ASSERT(cpu_fd >= 0 and "memfd_create for Engram storage failed");
+            EP_HOST_ASSERT(ftruncate(cpu_fd, num_rdma_storage_bytes) == 0 and "ftruncate for Engram storage failed");
+            void* cpu_ptr = mmap(reinterpret_cast<void*>(static_cast<uintptr_t>(addr + num_sym_bytes)),
+                                 num_rdma_storage_bytes, PROT_READ | PROT_WRITE,
+                                 MAP_SHARED | MAP_FIXED, cpu_fd, 0);
+            EP_HOST_ASSERT(cpu_ptr != MAP_FAILED and
+                           cpu_ptr == reinterpret_cast<void*>(static_cast<uintptr_t>(addr + num_sym_bytes)) and
+                           "failed to install Engram host overlay");
+            bind_host_numa(cpu_ptr, num_rdma_storage_bytes, ctx.numa_idx, debug);
+            EP_HOST_ASSERT(mlock(cpu_ptr, num_rdma_storage_bytes) == 0 and
+                           "mlock for Engram storage failed; increase the memlock limit");
+            std::memset(cpu_ptr, 0, num_rdma_storage_bytes);
+        } else {
+            auto storage_prop = ctx.gpu_alloc_prop(true);
+            cumem_create_with_fallback(&storage_handle, num_rdma_storage_bytes, &storage_prop);
+            CUDA_DRIVER_CHECK(lazy_cuMemMap(
+                addr + num_sym_bytes, num_rdma_storage_bytes, 0, storage_handle, 0));
+            set_access(addr, num_allocated_bytes, ctx.device_idx);
+        }
+#else
+        auto storage_prop = use_cpu_rdma_storage ? ctx.cpu_alloc_prop(true) : ctx.gpu_alloc_prop(true);
         cumem_create_with_fallback(&storage_handle, num_rdma_storage_bytes, &storage_prop);
         CUDA_DRIVER_CHECK(lazy_cuMemMap(
             addr + num_sym_bytes, num_rdma_storage_bytes, 0, storage_handle, 0));
@@ -174,6 +242,7 @@ public:
         } else {
             set_access(addr, num_allocated_bytes, ctx.device_idx);
         }
+#endif
 
         EP_HOST_ASSERT(reinterpret_cast<uint64_t>(ptr) % kNumAllocationAlignmentBytes == 0);
     }
@@ -182,8 +251,23 @@ public:
         auto addr = static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(ptr));
         CUDA_DRIVER_CHECK(lazy_cuMemUnmap(addr, num_sym_bytes));
         CUDA_DRIVER_CHECK(lazy_cuMemRelease(gpu_handle));
+#if defined(MUSART_VERSION)
+        if (use_cpu_rdma_storage) {
+            auto* host_addr = reinterpret_cast<void*>(static_cast<uintptr_t>(addr + num_sym_bytes));
+            EP_HOST_ASSERT(munlock(host_addr, num_rdma_storage_bytes) == 0);
+            EP_HOST_ASSERT(munmap(host_addr, num_rdma_storage_bytes) == 0);
+            if (cpu_fd >= 0) {
+                close(cpu_fd);
+                cpu_fd = -1;
+            }
+        } else {
+            CUDA_DRIVER_CHECK(lazy_cuMemUnmap(addr + num_sym_bytes, num_rdma_storage_bytes));
+            CUDA_DRIVER_CHECK(lazy_cuMemRelease(storage_handle));
+        }
+#else
         CUDA_DRIVER_CHECK(lazy_cuMemUnmap(addr + num_sym_bytes, num_rdma_storage_bytes));
         CUDA_DRIVER_CHECK(lazy_cuMemRelease(storage_handle));
+#endif
         CUDA_DRIVER_CHECK(lazy_cuMemAddressFree(
             addr, num_sym_bytes + num_rdma_storage_bytes));
     }
@@ -193,6 +277,9 @@ public:
 class HybridElasticSymmetricMemory final : public SymmetricMemory {
     int num_scaleup_ranks;
     int64_t num_rdma_storage_bytes;
+#if defined(MUSART_VERSION)
+    bool use_cpu_rdma_storage;
+#endif
     CUmemGenericAllocationHandle gpu_handle = {};
     std::vector<CUmemGenericAllocationHandle> storage_handles;
     int local_export_fd = -1;
@@ -204,6 +291,9 @@ public:
                                  const int& num_scaleup_ranks, const int& scaleout_rank_idx):
         num_scaleup_ranks(num_scaleup_ranks),
         num_rdma_storage_bytes(num_rdma_storage_bytes),
+#if defined(MUSART_VERSION)
+        use_cpu_rdma_storage(use_cpu_rdma_storage),
+#endif
         storage_handles(num_scaleup_ranks) {
         EP_HOST_ASSERT(num_sym_bytes > 0 and num_sym_bytes % kNumAllocationAlignmentBytes == 0);
         EP_HOST_ASSERT(num_rdma_storage_bytes > 0 and num_rdma_storage_bytes % kNumAllocationAlignmentBytes == 0);
@@ -230,19 +320,55 @@ public:
             auto [pid, fd] = shared_comm[num_scaleup_ranks * scaleout_rank_idx + i];
             int local_fd = fd;
             if (pid != local_pid) {
+#if defined(SYS_pidfd_open) && defined(SYS_pidfd_getfd)
                 int pidfd = syscall(SYS_pidfd_open, pid, 0);
                 EP_HOST_ASSERT(pidfd >= 0 and "`pidfd_open` failed");
                 local_fd = syscall(SYS_pidfd_getfd, pidfd, fd, 0);
                 EP_HOST_ASSERT(local_fd >= 0 and "`pidfd_getfd` failed");
                 close(pidfd);
+#else
+                std::string path = "/proc/" + std::to_string(pid) + "/fd/" + std::to_string(fd);
+#if defined(MUSART_VERSION)
+                local_fd = open(path.c_str(), use_cpu_rdma_storage ? (O_RDWR | O_CLOEXEC) : O_RDONLY);
+#else
+                local_fd = open(path.c_str(), O_RDONLY);
+#endif
+                EP_HOST_ASSERT(local_fd >= 0 and "`open(/proc/<pid>/fd/<fd>)` failed");
+#endif
             }
 
             const auto offset = num_sym_bytes + i * num_rdma_storage_bytes;
+#if defined(MUSART_VERSION)
+            if (use_cpu_rdma_storage) {
+                auto* local_cpu_ptr = mmap(
+                    reinterpret_cast<void*>(static_cast<uintptr_t>(addr + offset)),
+                    num_rdma_storage_bytes, PROT_READ | PROT_WRITE,
+                    MAP_SHARED | MAP_FIXED, local_fd, 0);
+                EP_HOST_ASSERT(local_cpu_ptr != MAP_FAILED and
+                               local_cpu_ptr == reinterpret_cast<void*>(
+                                   static_cast<uintptr_t>(addr + offset)) and
+                               "failed to map shared Engram CPU segment");
+                EP_HOST_ASSERT(mlock(local_cpu_ptr, num_rdma_storage_bytes) == 0 and
+                               "mlock for Engram CPU segment failed; increase the memlock limit");
+                if (pid == local_pid) {
+                    bind_host_numa(local_cpu_ptr, num_rdma_storage_bytes, ctx.numa_idx,
+                                   get_env<int>("EP_BUFFER_DEBUG", 0));
+                    std::memset(local_cpu_ptr, 0, num_rdma_storage_bytes);
+                }
+            } else {
+                CUDA_DRIVER_CHECK(lazy_cuMemImportFromShareableHandle(
+                    &storage_handles[i],
+                    reinterpret_cast<void*>(static_cast<uintptr_t>(local_fd)),
+                    CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR));
+                CUDA_DRIVER_CHECK(lazy_cuMemMap(addr + offset, num_rdma_storage_bytes, 0, storage_handles[i], 0));
+            }
+#else
             CUDA_DRIVER_CHECK(lazy_cuMemImportFromShareableHandle(
                 &storage_handles[i],
                 reinterpret_cast<void*>(static_cast<uintptr_t>(local_fd)),
                 CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR));
             CUDA_DRIVER_CHECK(lazy_cuMemMap(addr + offset, num_rdma_storage_bytes, 0, storage_handles[i], 0));
+#endif
 
             if (pid != local_pid) {
                 close(local_fd);
@@ -254,10 +380,28 @@ public:
         // Enable access
         if (use_cpu_rdma_storage) {
             set_access(addr, num_sym_bytes, ctx.device_idx);
+#if !defined(MUSART_VERSION)
             set_access(addr + num_sym_bytes, num_rdma_storage_bytes * num_scaleup_ranks,
                        ctx.device_idx, ctx.numa_idx);
+#endif
         } else {
             set_access(addr, num_mapped_bytes, ctx.device_idx);
+#if defined(MUSART_VERSION)
+            if (ctx.device_idx != 0) {
+                // Workaround for MUSA driver bug: muMemGetAddressRange_v2 returns
+                // base=NULL for imported shareable VMM mappings on dev >= 1 unless
+                // dev 0 is also present in the access descriptor set.
+                CUmemAccessDesc descs[2] = {};
+                descs[0].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+                descs[0].location.id = ctx.device_idx;
+                descs[0].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+                descs[1].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+                descs[1].location.id = 0;
+                descs[1].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+                CUDA_DRIVER_CHECK(lazy_cuMemSetAccess(
+                    addr + num_sym_bytes, num_rdma_storage_bytes * num_scaleup_ranks, descs, 2));
+            }
+#endif
         }
     }
 
@@ -267,11 +411,30 @@ public:
         CUDA_DRIVER_CHECK(lazy_cuMemUnmap(addr, num_sym_bytes));
         CUDA_DRIVER_CHECK(lazy_cuMemRelease(gpu_handle));
 
+#if defined(MUSART_VERSION)
+        if (use_cpu_rdma_storage) {
+            auto* host_addr = reinterpret_cast<void*>(
+                static_cast<uintptr_t>(addr + num_sym_bytes));
+            EP_HOST_ASSERT(munlock(host_addr, num_rdma_storage_bytes * num_scaleup_ranks) == 0);
+            EP_HOST_ASSERT(munmap(host_addr, num_rdma_storage_bytes * num_scaleup_ranks) == 0);
+            if (local_export_fd >= 0) {
+                close(local_export_fd);
+                local_export_fd = -1;
+            }
+        } else {
+            if (local_export_fd >= 0)
+                close(local_export_fd);
+            CUDA_DRIVER_CHECK(lazy_cuMemUnmap(addr + num_sym_bytes, num_rdma_storage_bytes * num_scaleup_ranks));
+            for (int i = 0; i < num_scaleup_ranks; ++ i)
+                CUDA_DRIVER_CHECK(lazy_cuMemRelease(storage_handles[i]));
+        }
+#else
         if (local_export_fd >= 0)
             close(local_export_fd);
         CUDA_DRIVER_CHECK(lazy_cuMemUnmap(addr + num_sym_bytes, num_rdma_storage_bytes * num_scaleup_ranks));
         for (int i = 0; i < num_scaleup_ranks; ++ i)
             CUDA_DRIVER_CHECK(lazy_cuMemRelease(storage_handles[i]));
+#endif
 
         CUDA_DRIVER_CHECK(lazy_cuMemAddressFree(addr, num_sym_bytes + num_rdma_storage_bytes * num_scaleup_ranks));
     }
@@ -281,6 +444,16 @@ public:
     static shared_handle_t create_shared_handle(const int64_t& num_bytes,
                                                 const bool& use_cpu_rdma_storage) {
         EP_HOST_ASSERT(num_bytes > 0 and num_bytes % kNumAllocationAlignmentBytes == 0);
+#if defined(MUSART_VERSION)
+        if (use_cpu_rdma_storage) {
+            int fd = static_cast<int>(syscall(
+                SYS_memfd_create, "deep-ep-engram-shared", MFD_CLOEXEC));
+            EP_HOST_ASSERT(fd >= 0 and "memfd_create for shared Engram storage failed");
+            EP_HOST_ASSERT(ftruncate(fd, num_bytes) == 0 and
+                           "ftruncate for shared Engram storage failed");
+            return {getpid(), fd};
+        }
+#endif
 
         DeviceContext ctx;
         auto prop = use_cpu_rdma_storage ? ctx.cpu_alloc_prop(true) : ctx.gpu_alloc_prop(true);

@@ -5,6 +5,29 @@
 
 namespace deep_ep::ep {
 
+#if USE_MUSA
+template <int kHiddenBytes, int kNumTopk, int kNumLayouts, int kTokensPerLayout>
+struct CombineReceivePlanes {
+    static constexpr uintptr_t kAlignment = 512;
+    static constexpr int64_t kNumSlots = static_cast<int64_t>(kNumLayouts) * kTokensPerLayout;
+    uint8_t* hidden_base;
+
+    __device__ __forceinline__ explicit CombineReceivePlanes(void* base) :
+        hidden_base(reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(base) + kAlignment - 1) & ~(kAlignment - 1))) {
+        static_assert(kHiddenBytes % kAlignment == 0 && kNumSlots * kNumTopk * sizeof(float) >= kAlignment - 1);
+    }
+
+    __device__ __forceinline__ void* hidden(int layout_slot, int token_slot) const {
+        return hidden_base + (static_cast<int64_t>(layout_slot) * kTokensPerLayout + token_slot) * kHiddenBytes;
+    }
+
+    __device__ __forceinline__ float* weights(int layout_slot, int token_slot) const {
+        return reinterpret_cast<float*>(hidden_base + kNumSlots * kHiddenBytes) +
+            (static_cast<int64_t>(layout_slot) * kTokensPerLayout + token_slot) * kNumTopk;
+    }
+};
+#endif
+
 template <bool kAllowMultipleReduction, int kNumRanks, int kNumTopk>
 constexpr bool use_rank_layout() {
     if constexpr (not kAllowMultipleReduction)
@@ -19,10 +42,12 @@ constexpr int get_num_tokens_in_layout() {
 
 template <int kLength, int kMaxUnrollFactor, int kWarpSize = 32>
 constexpr int get_max_unroll_factor() {
+    static_assert(kMaxUnrollFactor > 0 && kWarpSize > 0 && kLength % kWarpSize == 0,
+                  "Invalid length, cannot find unrolling factor");
     for (int i = kMaxUnrollFactor; i >= 1; -- i)
         if (kLength % (kWarpSize * i) == 0)
             return i;
-    throw std::logic_error("Invalid length, cannot find unrolling factor");
+    return 1; // Guaranteed by the warp-size divisibility check above.
 }
 
 // Determine the vector type for combine loads/stores based on arch and hidden size alignment
@@ -52,14 +77,28 @@ void compute_topk_slots(int (&topk_slot_idx)[kNumValidTopk], uint32_t mask,
     }
 }
 
-template <int kHiddenVec, int kUnrollFactor, int kNumExpectedTopk, int kNumValidTopk,
+template <bool kAllowStreamingStore, typename vec_t>
+__device__ __forceinline__ void store_combine_payload(vec_t* destination, const vec_t& value, bool stream_payload) {
+#if USE_MUSA && defined(__MUSA_ARCH__) && (__MUSA_ARCH__ == 310)
+    if constexpr (kAllowStreamingStore) {
+        if (stream_payload) {
+            __stcs(destination, value);
+            return;
+        }
+    }
+#endif
+    *destination = value;
+}
+
+template <int kHiddenVec, int kUnrollFactor, int kNumExpectedTopk, bool kAllowStreamingStore = false, int kNumValidTopk,
           typename vec_t, typename get_src_buffer_ptr_func_t, typename wait_buffer_func_t>
 __device__ __forceinline__
 void combine_reduce(const int& lane_idx, int (&topk_slot_idx)[kNumValidTopk],
                     vec_t* dst_buffer_ptr,
                     const get_src_buffer_ptr_func_t& get_src_buffer_ptr_func,
                     const wait_buffer_func_t& wait_buffer_func,
-                    vec_t* bias_0 = nullptr, vec_t* bias_1 = nullptr) {
+                    vec_t* bias_0 = nullptr, vec_t* bias_1 = nullptr,
+                    bool stream_payload = false) {
     constexpr int kNumElemsPerVec = sizeof(vec_t) / sizeof(nv_bfloat16);
     EP_STATIC_ASSERT(kNumElemsPerVec % 2 == 0, "Invalid number of elements");
     EP_STATIC_ASSERT(kHiddenVec % (kUnrollFactor * 32) == 0, "Invalid unrolling");
@@ -105,7 +144,11 @@ void combine_reduce(const int& lane_idx, int (&topk_slot_idx)[kNumValidTopk],
                 #pragma unroll
                 for (int l = 0; l < kNumElemsPerVec / 2; ++ l)
                     bf162_view_0[j * (kNumElemsPerVec / 2) + l] += bf162_view_1[j * (kNumElemsPerVec / 2) + l];
-                dst_buffer_ptr[i * (kUnrollFactor * 32) + j * 32 + lane_idx] = values_0[j];
+                if constexpr (kAllowStreamingStore)
+                    store_combine_payload<true>(
+                        dst_buffer_ptr + i * (kUnrollFactor * 32) + j * 32 + lane_idx, values_0[j], stream_payload);
+                else
+                    dst_buffer_ptr[i * (kUnrollFactor * 32) + j * 32 + lane_idx] = values_0[j];
             }
         }
     } else {
@@ -163,7 +206,11 @@ void combine_reduce(const int& lane_idx, int (&topk_slot_idx)[kNumValidTopk],
                 #pragma unroll
                 for (int l = 0; l < kNumElemsPerVec / 2; ++ l)
                     bf162_view[l] = __float22bfloat162_rn(reduced[j * (kNumElemsPerVec / 2) + l]);
-                dst_buffer_ptr[i * (kUnrollFactor * 32) + j * 32 + lane_idx] = casted_value;
+                if constexpr (kAllowStreamingStore)
+                    store_combine_payload<true>(
+                        dst_buffer_ptr + i * (kUnrollFactor * 32) + j * 32 + lane_idx, casted_value, stream_payload);
+                else
+                    dst_buffer_ptr[i * (kUnrollFactor * 32) + j * 32 + lane_idx] = casted_value;
             }
         }
     }

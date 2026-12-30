@@ -1,0 +1,12 @@
+#pragma once
+
+#if __cplusplus >= 202002L && defined(__has_include_next) && __has_include_next(<format>)
+#include_next <format>
+#else
+#define FMT_HEADER_ONLY
+#include <fmt/base.h>
+#include <fmt/format.h>
+namespace std {
+using fmt::format;
+}
+#endif

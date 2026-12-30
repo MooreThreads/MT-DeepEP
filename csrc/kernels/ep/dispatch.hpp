@@ -14,6 +14,7 @@
 #include <deep_ep/layout/ep/token.cuh>
 
 #include "../../runtime/jit.hpp"
+#include "../../utils/system.hpp"
 
 namespace deep_ep::ep {
 
@@ -41,7 +42,7 @@ static void launch_dispatch(void* x, void* sf,
                             const int& num_sf_packs, const int& sf_token_stride, const int& sf_hidden_stride,
                             const int& num_experts, const int& num_topk, const int& expert_alignment,
                             const deep_jit::NoRefPtr& nccl_dev_comm, const ncclWindow_t& nccl_window,
-                            void* buffer,
+                            void* buffer, const int64_t& num_buffer_bytes,
                             void* workspace, void* mapped_host_workspace,
                             const int& scaleout_rank_idx, const int& scaleup_rank_idx,
                             const int& num_scaleout_ranks, const int& num_scaleup_ranks,
@@ -70,12 +71,32 @@ static void launch_dispatch(void* x, void* sf,
     int num_dispatch_warps = 0;
     int num_scaleout_warps = 0, num_forward_warps = 0;
     int num_threads = 0;
+    bool batch_gin = false;
 
     // Maximize shared memory utilization
     if (num_scaleout_ranks == 1) {
         const auto token_layout = get_dispatch_token_layout(hidden, elem_size, num_sf_packs, num_topk);
+#if defined(MUSART_VERSION)
+        if (not is_scaleup_nvlink) {
+            const bool batch_fp8 = elem_size == 1 and num_sf_packs > 0 and get_env<int>("EP_FULLGIN_BATCH_FP8", 1) != 0;
+            const bool batch_bf16 = elem_size == 2 and num_sf_packs == 0 and get_env<int>("EP_FULLGIN_BATCH_BF16", 1) != 0;
+            batch_gin = (batch_fp8 or batch_bf16) and
+                layout::BufferLayout<false>(token_layout, num_ranks, num_max_tokens_per_rank).get_num_bytes() <=
+                    num_buffer_bytes / 2;
+        }
+#endif
         num_dispatch_warps = std::min<int>(
             (num_smem_bytes - num_notify_smem_bytes) / token_layout.get_num_bytes<true>(), 32 - num_notify_warps);
+#if defined(MUSART_VERSION)
+        const auto hidden_bytes = hidden * elem_size;
+        if (is_scaleup_nvlink && cached_mode && elem_size == 2 && num_ranks == 8 && num_sf_packs == 0 &&
+            hidden_bytes >= 8192 && hidden_bytes % 512 == 0 &&
+            ((num_max_tokens_per_rank >= 64 && num_max_tokens_per_rank <= 256) ||
+             num_max_tokens_per_rank >= num_sms * 32) &&
+            jit->device.get_arch_pair() == std::pair{3, 1}) {
+            num_dispatch_warps = 32;
+        }
+#endif
         num_threads = (num_notify_warps + num_dispatch_warps) * 32;
     } else {
         // Hybrid kernels
@@ -88,7 +109,7 @@ static void launch_dispatch(void* x, void* sf,
     std::string header_name, func_name;
     if (num_scaleout_ranks == 1) {
         header_name = "dispatch";
-        func_name = std::format("dispatch_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>",
+        func_name = std::format("dispatch_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>",
             is_scaleup_nvlink,
             do_cpu_sync,
             reuse_slot_indices,
@@ -98,10 +119,16 @@ static void launch_dispatch(void* x, void* sf,
             hidden * elem_size, num_sf_packs,
             num_max_tokens_per_rank,
             num_experts, num_topk, expert_alignment,
-            num_qps, num_timeout_cycles);
+            num_qps, num_timeout_cycles, batch_gin);
     } else {
         header_name = "hybrid_dispatch";
-        func_name = std::format("hybrid_dispatch_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>",
+        int scaleout_update_interval = 6;
+#if defined(MUSART_VERSION)
+        const int64_t num_channels = static_cast<int64_t>(num_sms) * num_scaleout_warps;
+        const auto estimated_remote_tokens = static_cast<int64_t>(num_tokens) * std::min(num_topk, num_scaleout_ranks);
+        scaleout_update_interval = estimated_remote_tokens <= num_channels * num_scaleout_ranks ? 1 : 12;
+#endif
+        func_name = std::format("hybrid_dispatch_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>",
             do_cpu_sync,
             reuse_slot_indices,
             num_sms,
@@ -110,7 +137,7 @@ static void launch_dispatch(void* x, void* sf,
             hidden * elem_size, num_sf_packs,
             num_max_tokens_per_rank,
             num_experts, num_topk, expert_alignment,
-            num_qps, num_timeout_cycles);
+            num_qps, num_timeout_cycles, scaleout_update_interval);
     }
     const auto kernel = jit->compile("dispatch", std::format(R"(
 #include <deep_ep/impls/ep/{}.cuh>
@@ -120,14 +147,34 @@ static void __instantiate_kernel() {{
 }}
 )", header_name, func_name));
 
+    // Allocate the buffers described by the kernel layout. The opt-in device
+    // capacity also includes compiler-generated static shared memory.
+#if defined(MUSART_VERSION)
+    const auto token_layout = get_dispatch_token_layout(hidden, elem_size, num_sf_packs, num_topk);
+    // On MUSA Hybrid, scale-out warps stage directly via registers (0 SMEM); only forward warps need SMEM.
+    const int launch_smem_bytes = num_scaleout_ranks > 1
+        ? num_notify_smem_bytes + num_forward_warps * token_layout.get_num_bytes<true>()
+        : 0;
+    EP_HOST_ASSERT(launch_smem_bytes <= num_smem_bytes);
+#endif
+
     // Launch
     const auto options = deep_jit::cuda::LaunchOptions {
         .stream = stream.stream(),
-        .num_smem_bytes = num_smem_bytes,
+#if defined(MUSART_VERSION)
+        .num_smem_bytes = launch_smem_bytes,
+#else
+            .num_smem_bytes = num_smem_bytes,
+#endif
         .grid_dim = dim3(num_sms, 1, 1),
         .block_dim = dim3(num_threads, 1, 1),
+#if defined(MUSART_VERSION)
+        .cluster_dim = dim3(1, 1, 1),
+        .cooperative = false,
+#else
         .cluster_dim = dim3(2 - (num_sms % 2), 1, 1),
         .cooperative = true,
+#endif
     };
     if (num_scaleout_ranks == 1) {
         jit->launch(
@@ -183,10 +230,20 @@ static void launch_dispatch_copy_epilogue(void* buffer, void* workspace,
                                           const int& num_channels,
                                           const bool& do_expand, const bool& cached_mode,
                                           const bool& do_zero_padding,
+#if defined(MUSART_VERSION)
+                                          int* sf_src_map, int* sf_sync_ptr, const int& num_allocated_tokens,
+#endif
                                           const at::cuda::CUDAStream& stream) {
     // Maximize shared memory utilization
+#if defined(MUSART_VERSION)
+    // MUSA mp_31 uses static TME staging (2 x 4 KiB/warp for >4 KiB hidden, 1 x 4 KiB/warp for <=4 KiB).
+    const bool use_tme = jit->device.get_arch_pair() == std::pair{3, 1} and
+        num_hidden_bytes >= 2048 and num_hidden_bytes % 32 == 0 and num_max_tokens_per_rank >= 512;
+    const int num_warps = use_tme ? (num_hidden_bytes > 4096 ? 20 : 30) : 24;
+#else
     const auto token_layout = layout::TokenLayout(num_hidden_bytes, num_sf_packs * sizeof(sf_pack_t), num_topk, true);
     const auto num_warps = std::min(num_smem_bytes / token_layout.get_num_bytes<true>(), 32);
+#endif
     const auto num_threads = num_warps * 32;
 
     // Compile
@@ -207,10 +264,18 @@ static void __instantiate_kernel() {{
     jit->launch(
         kernel, {
             .stream = stream.stream(),
+#if defined(MUSART_VERSION)
+            .num_smem_bytes = 0,
+#else
             .num_smem_bytes = num_smem_bytes,
+#endif
             .grid_dim = dim3(num_sms, 1, 1),
             .block_dim = dim3(num_threads, 1, 1),
+#if defined(MUSART_VERSION)
+            .enable_pdl = false,
+#else
             .enable_pdl = true,
+#endif
         },
         buffer, workspace,
         psum_num_recv_tokens_per_scaleup_rank,
@@ -222,6 +287,9 @@ static void __instantiate_kernel() {{
         num_recv_tokens,
         recv_sf_token_stride, recv_sf_hidden_stride,
         scaleout_rank_idx, scaleup_rank_idx
+#if defined(MUSART_VERSION)
+        , sf_src_map, sf_sync_ptr, num_allocated_tokens
+#endif
     );
 }
 

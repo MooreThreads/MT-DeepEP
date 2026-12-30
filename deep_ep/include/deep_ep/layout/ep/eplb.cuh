@@ -3,10 +3,14 @@
 #include <deep_ep/common/compiled.cuh>
 #include <deep_ep/common/exception.cuh>
 #include <deep_ep/common/math.cuh>
+#include <deep_ep/layout/ep/workspace.cuh>
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) && !defined(__MUSACC__)
 #include <cub/block/block_scan.cuh>
+#endif
+#if defined(__CUDACC__) || defined(__MUSACC__)
 #include <deep_ep/comm/handle.cuh>
+#include <deep_ep/common/ptx.cuh>
 #endif
 
 namespace deep_ep::layout {
@@ -25,16 +29,24 @@ struct alignas(kNumTMAAlignmentBytes) EPLBSharedMemoryLayout {
     int num_tasks;
     EPLBTask tasks[kNumMaxTasks];
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(__MUSACC__)
     template <int kNumRanks, int kNumLocalExperts, int kNumRedundantExperts, int kNumThreads, int kNumWorkspaceBytes>
     __forceinline__ __device__ void build_tasks(const int* redundancy_mapping, const int& rank_idx, const int& thread_idx,
                                                void* smem_workspace_ptr) {
         EP_STATIC_ASSERT(kNumLocalExperts > 0, "Invalid number of local experts");
 
         // Reuse TMA storage for the block scan
+#if USE_MUSA
+        constexpr int kNumWarps = kNumThreads / 32;
+        EP_STATIC_ASSERT(kNumThreads % 32 == 0, "Task scan requires full warps");
+        EP_STATIC_ASSERT(kNumWarps * sizeof(int) <= kNumWorkspaceBytes, "Insufficient shared-memory workspace");
+        auto* warp_counts = static_cast<int*>(smem_workspace_ptr);
+        const int warp_idx = ptx::get_warp_idx(), lane_idx = ptx::get_lane_idx();
+#else
         using BlockScan = cub::BlockScan<int, kNumThreads>;
         EP_STATIC_ASSERT(sizeof(typename BlockScan::TempStorage) <= kNumWorkspaceBytes, "Insufficient shared-memory workspace");
         auto& smem_workspace = *static_cast<typename BlockScan::TempStorage*>(smem_workspace_ptr);
+#endif
 
         // Compact local expert exchanges in mapping order
         int num_found_tasks = 0;
@@ -43,7 +55,22 @@ struct alignas(kNumTMAAlignmentBytes) EPLBSharedMemoryLayout {
             const int expert_idx = i < kNumRanks * kNumRedundantExperts ? redundancy_mapping[i] : -1;
             const int is_local = expert_idx >= 0 and expert_idx / kNumLocalExperts == rank_idx;
             int task_idx, num_iter_found_tasks;
+#if USE_MUSA
+            const auto mask = ptx::gather(is_local != 0);
+            if (lane_idx == 0)
+                warp_counts[warp_idx] = __popc(mask);
+            __syncthreads();
+            task_idx = __popc(mask & ((1u << lane_idx) - 1));
+            num_iter_found_tasks = 0;
+            for (int warp = 0; warp < kNumWarps; ++warp) {
+                const auto count = warp_counts[warp];
+                if (warp < warp_idx)
+                    task_idx += count;
+                num_iter_found_tasks += count;
+            }
+#else
             BlockScan(smem_workspace).ExclusiveSum(is_local, task_idx, num_iter_found_tasks);
+#endif
             if (is_local) {
                 task_idx += num_found_tasks;
                 EP_DEVICE_ASSERT(task_idx < kNumMaxTasks);
@@ -66,6 +93,12 @@ struct alignas(kNumTMAAlignmentBytes) EPLBSharedMemoryLayout {
 };
 EP_STATIC_ASSERT(sizeof(EPLBSharedMemoryLayout) <= EPLBSharedMemoryLayout::kNumBytes, "LB metadata exceeds shared-memory capacity");
 
+struct EPLBGradientTasks {
+    int first_task[EPSignals::kNumMaxExpertsPerRank];
+    int next_task[EPLBSharedMemoryLayout::kNumMaxTasks];
+    const float* peer_grads[EPLBSharedMemoryLayout::kNumMaxTasks];
+};
+
 static constexpr int kNumMaxWeightEntries = 16;
 
 struct EPWeight {
@@ -86,7 +119,7 @@ struct EPWeightList {
     }
 };
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(__MUSACC__)
 // Claim chunks in weight, chunk, task order
 template <int kNumWeights, int kNumBytesPerChunk>
 struct EPWeightIterator {
@@ -97,8 +130,8 @@ struct EPWeightIterator {
     int* chunk_idx_counter;
 
     // States, valid after a successful `next()`
-    int num_chunk_bytes;
-    void *src_ptr, *dst_ptr;
+    int num_chunk_bytes = 0;
+    void *src_ptr = nullptr, *dst_ptr = nullptr;
 
     __forceinline__ __device__ EPWeightIterator(const comm::NCCLGin& gin, const EPLBSharedMemoryLayout& smem_layout,
                                                 const EPWeight* weights,
@@ -134,6 +167,18 @@ struct EPWeightIterator {
             redundant_expert_idx * num_bytes_per_expert + chunk_offset), dst_nvl_rank_idx);
         return true;
     }
+
+#if USE_MUSA
+    __forceinline__ __device__ bool next_warp() {
+        const int found = ptx::get_lane_idx() == 0 and next();
+        if (not ptx::exchange(found, 0))
+            return false;
+        num_chunk_bytes = ptx::exchange(num_chunk_bytes, 0);
+        src_ptr = ptx::exchange(src_ptr, 0);
+        dst_ptr = ptx::exchange(dst_ptr, 0);
+        return true;
+    }
+#endif
 
 private:
     int weight_idx = 0, num_skipped_chunks = 0;

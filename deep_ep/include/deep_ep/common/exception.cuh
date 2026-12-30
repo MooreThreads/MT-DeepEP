@@ -37,18 +37,24 @@ public:
 #define EP_HOST_UNREACHABLE(reason) (throw EPException("Assertion", __FILE__, __LINE__, reason))
 #endif
 
+#if defined(__MUSACC__)
+#define EP_DEVICE_TRAP() ((void)0)
+#else
+#define EP_DEVICE_TRAP() asm("trap;")
+#endif
+
 #ifndef EP_DEVICE_ASSERT
 #define EP_DEVICE_ASSERT(cond)                                                             \
     do {                                                                                   \
         if (not(cond)) {                                                                   \
             printf("Assertion failed: %s:%d, condition: %s\n", __FILE__, __LINE__, #cond); \
-            asm("trap;");                                                                  \
+            EP_DEVICE_TRAP();                                                                  \
         }                                                                                  \
     } while (0)
 #endif
 
 #ifndef EP_UNIFIED_ASSERT
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) || defined(__MUSA_ARCH__)
 #define EP_UNIFIED_ASSERT(cond) EP_DEVICE_ASSERT(cond)
 #else
 #define EP_UNIFIED_ASSERT(cond) EP_HOST_ASSERT(cond)

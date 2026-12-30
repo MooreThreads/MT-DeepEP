@@ -16,6 +16,7 @@ template <bool kUseExpandedLayout, bool kAllowMultipleReduction,
           int kHidden,
           int kNumMaxTokensPerRank,
           int kNumExperts, int kNumTopk,
+          bool kSeparatePayload = false,
           int kNumThreads = kNumWarps * 32,
           int kNumHiddenBytes = kHidden * sizeof(nv_bfloat16),
           int kNumRanks = kNumScaleoutRanks == 1 ? kNumScaleupRanks : kNumScaleoutRanks,
@@ -29,6 +30,118 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
                              void* bias_0, void* bias_1,
                              const int num_combined_tokens,
                              const int scaleout_rank_idx, const int scaleup_rank_idx) {
+#if USE_MUSA
+    constexpr int kNumExpertsPerScaleout = kNumExperts / kNumScaleoutRanks;
+    constexpr int kNumExpertsPerRank = kNumExperts / (kNumScaleupRanks * kNumScaleoutRanks);
+    EP_STATIC_ASSERT(kNumExperts % (kNumScaleupRanks * kNumScaleoutRanks) == 0, "Invalid number of experts or ranks");
+
+    // Utils
+    const auto sm_idx = static_cast<int>(blockIdx.x);
+    const auto warp_idx = ptx::get_warp_idx(), lane_idx = ptx::get_lane_idx();
+    const auto global_warp_idx = warp_idx * kNumSMs + sm_idx;   // NOTES: Here we prioritize distributing tasks to different SMs to ensure that the last wave is evenly concentrated on each SM.
+
+    // Load buffers from scale-out or scale-up ranks
+    extern __shared__ __align__(kNumTMAAlignmentBytes) int8_t smem[];
+    const auto comm_token_layout = layout::TokenLayout(kNumHiddenBytes, 0, kNumTopk, false);
+    const auto comm_buffer = layout::BufferLayout<false>(
+        comm_token_layout, kNumTokensInLayout, kNumMaxTokensPerRank, recv_buffer);
+    using receive_planes_t = CombineReceivePlanes<kNumHiddenBytes, kNumTopk, kNumTokensInLayout, kNumMaxTokensPerRank>;
+
+    // Store buffers
+    const auto output_token_layout = layout::TokenLayout(kNumHiddenBytes, 0, 0, false);
+    const auto output_buffer = layout::BufferLayout<false>(output_token_layout, 1, num_combined_tokens, combined_x);
+
+    // Bias layout
+    const auto bias_0_buffer = layout::BufferLayout<false>(output_token_layout, 1, num_combined_tokens, bias_0);
+    const auto bias_1_buffer = layout::BufferLayout<false>(output_token_layout, 1, num_combined_tokens, bias_1);
+
+    // Will block until the main combine kernel has finished and all data are visible
+    // NOTES: PDL is used, please do not use `__ldg`
+    cudaGridDependencySynchronize();
+
+    // Read from buffers and do reduction
+    for (int token_idx = global_warp_idx; token_idx < num_combined_tokens; token_idx += kNumWarps * kNumSMs) {
+        // Preprocess all indices
+        int stored_dst_rank_idx = -1, stored_dst_expert_idx = -1;
+        EP_STATIC_ASSERT(kNumTopk <= 32, "Too many top-k selections");
+        if (lane_idx < kNumTopk) {
+            stored_dst_expert_idx = static_cast<int>(combined_topk_idx[token_idx * kNumTopk + lane_idx]);
+            stored_dst_rank_idx = stored_dst_expert_idx >= 0 ?
+                stored_dst_expert_idx / (kNumScaleoutRanks == 1 ? kNumExpertsPerRank : kNumExpertsPerScaleout) : -1;
+        }
+        __syncwarp();
+
+        // Sort valid top-k indices to front
+        const auto [should_deduplicate, deduplicate_key] = [&]() -> std::pair<bool, int> {
+            if constexpr (kUseExpandedLayout and not kAllowMultipleReduction) {
+                // Activations are never reduced before
+                return {false, 0};
+            } else if constexpr (kNumScaleoutRanks != 1 and not kUseExpandedLayout and not kAllowMultipleReduction) {
+                // Hybrid mode without expanded layout and multiple reduction. Should deduplicate on a per-rank basis
+                return {true, stored_dst_expert_idx >= 0 ? stored_dst_expert_idx / kNumExpertsPerRank : -1};
+            } else {
+                // Should deduplicate on a per-rank (for non-hybrid mode) or a per-scale-rank (for hybrid mode) basis
+                return {true, stored_dst_rank_idx};
+            }
+        }();
+        auto reduce_valid_mask = should_deduplicate ?
+            ptx::gather(ptx::deduplicate(deduplicate_key, lane_idx) and stored_dst_rank_idx >= 0) :
+            ptx::gather(stored_dst_rank_idx >= 0);
+        int topk_slot_idx[kNumTokensInLayout];
+        compute_topk_slots(
+            topk_slot_idx, reduce_valid_mask,
+            [=](const int& idx) {
+                return kUseRankLayout ? ptx::exchange(stored_dst_rank_idx, idx) : idx;
+            }
+        );
+
+        // Iterate over per-hidden-chunk stage
+        using combine_vec_t = typename CombineVecTraits<kHidden * sizeof(nv_bfloat16)>::vec_t;
+        constexpr int kHiddenVec = kHidden * sizeof(nv_bfloat16) / sizeof(combine_vec_t);
+        constexpr int kUnrollFactor = get_max_unroll_factor<kHiddenVec, 4>();
+        // Compacted slots let all topologies stop at the first invalid source.
+        constexpr int kNumExpectedTopk = 0;
+        combine_reduce<kHiddenVec, kUnrollFactor, kNumExpectedTopk, true>(
+            lane_idx, topk_slot_idx,
+            static_cast<combine_vec_t*>(output_buffer.get_token_buffer(token_idx).get_base_ptr()),
+            /* Get source base */ [=](const int& slot_idx) {
+                if constexpr (kSeparatePayload)
+                    return static_cast<combine_vec_t*>(receive_planes_t(recv_buffer).hidden(slot_idx, token_idx));
+                return static_cast<combine_vec_t*>(
+                    comm_buffer.get_rank_buffer(slot_idx).get_token_buffer(token_idx).get_base_ptr());
+            },
+            /* Wait buffer release */ [=]() {
+                __syncwarp();
+            },
+            /* Bias 0 */ bias_0 == nullptr ?
+                nullptr : static_cast<combine_vec_t*>(bias_0_buffer.get_token_buffer(token_idx).get_base_ptr()),
+            /* Bias 1 */ bias_1 == nullptr ?
+                nullptr : static_cast<combine_vec_t*>(bias_1_buffer.get_token_buffer(token_idx).get_base_ptr()),
+            /* stream_payload */ true
+        );
+        __syncwarp();
+
+        // Write top-k weights
+        if (combined_topk_weights != nullptr) {
+            const auto master_lane_idx = ptx::get_master_lane_idx(ptx::match(stored_dst_rank_idx));
+            if (lane_idx < kNumTopk) {
+                float value = 0;
+                if (stored_dst_rank_idx >= 0) {
+                    const int slot = kUseRankLayout ? stored_dst_rank_idx : master_lane_idx;
+                    const auto dst_ptr = [&]() {
+                        if constexpr (kSeparatePayload)
+                            return receive_planes_t(recv_buffer).weights(slot, token_idx);
+                        return comm_buffer.get_rank_buffer(slot).get_token_buffer(token_idx).get_topk_weights_ptr();
+                    }() + lane_idx;
+                    value = *dst_ptr;
+                }
+                combined_topk_weights[token_idx * kNumTopk + lane_idx] = value;
+            }
+            __syncwarp();
+        }
+    }
+#else
+
     constexpr int kNumExpertsPerScaleout = kNumExperts / kNumScaleoutRanks;
     constexpr int kNumExpertsPerRank = kNumExperts / (kNumScaleupRanks * kNumScaleoutRanks);
     EP_STATIC_ASSERT(kNumExperts % (kNumScaleupRanks * kNumScaleoutRanks) == 0, "Invalid number of experts or ranks");
@@ -140,6 +253,7 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
             __syncwarp();
         }
     }
+#endif
 }
 
 }  // namespace deep_ep::ep

@@ -41,9 +41,9 @@ class PPBuffer(BufferBase):
         self.storage = self.runtime.storage
 
         # Call a barrier to ensure initialization visibility for all peers
-        torch.cuda.synchronize()
-        group.barrier()
-        torch.cuda.synchronize()
+        torch.musa.synchronize()
+        dist.barrier(group=group, device_ids=[torch.musa.current_device()])
+        torch.musa.synchronize()
 
     def send(self, x: torch.Tensor, dst_rank_idx: int, num_sms: Optional[int] = None) -> None:
         """Send a tensor to an adjacent rank in the pipeline-parallel ring.

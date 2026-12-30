@@ -97,6 +97,7 @@ struct NCCLGin {
     __device__ __forceinline__
     void red_add_rel(dtype_t* sym_ptr, const dtype_t& value, const int& dst_rank_idx,
                      const int& extra_options = 0) const {
+
         const auto dst_ptr = get_sym_ptr<team_t>(sym_ptr, dst_rank_idx);
         // Use symmetric pointers as much as possible, RDMA otherwise
         if (dst_ptr != nullptr) {
@@ -110,18 +111,19 @@ struct NCCLGin {
             EP_DEVICE_ASSERT((std::is_same_v<dtype_t, int64_t>) or (std::is_same_v<dtype_t, uint64_t>));
             // TODO(NCCL): support all dtypes
             gin.signal(TEAM_WORLD_RAIL(), dst_rank_idx,
-                       ncclGin_VASignalAdd(nccl_window, reinterpret_cast<int64_t>(sym_ptr) - lsa_base_ptr, static_cast<uint64_t>(value)),
+                       ncclGin_VASignalAdd{nccl_window, static_cast<size_t>(get_sym_offset(sym_ptr)), static_cast<uint64_t>(value)},
                        ncclCoopThread(),
                        ncclGin_None(),
-                       cuda::thread_scope_thread,
-                       cuda::thread_scope_device,
+                       musa::thread_scope_thread,
+                       musa::thread_scope_device,
                        ncclGinOptFlagsDefault | extra_options);
         }
+
     }
 
     __device__ __forceinline__
     void wait(ncclGinRequest_t& request,
-              const cuda::memory_order order = cuda::memory_order_acquire) const {
+              const musa::memory_order order = musa::memory_order_acquire) const {
         gin.wait(request, ncclCoopThread(), ncclGin_None(), order);
     }
 
@@ -182,11 +184,27 @@ struct NCCLGin {
             // NOTES: signals are rolling counters, whose width follows the shadow counter type
             const auto shadow_ptr = gin.getSignalShadowPtr(signal_idx);
             const auto target = ++(*shadow_ptr);
+#if USE_MUSA
+            static_assert(sizeof(*shadow_ptr) == sizeof(uint64_t), "GIN signal counters require 64-bit shadows");
+            const auto start = clock64();
+            while (true) {
+                const auto actual = gin.readSignal(signal_idx, sizeof(*shadow_ptr) * 8,
+                                                   musa::memory_order_acquire);
+                if (actual - target < (uint64_t{1} << 63))
+                    break;
+                if (clock64() - start >= kNumTimeoutCycles) {
+                    printf("DeepEP Gin signal timeout, rank: %d, signal_idx: %d, signal: %lu, target: %lu\n",
+                           rank_idx, signal_idx, actual, target);
+                    ptx::trap();
+                    break;
+                }
+            }
+#else
             const auto result = gin.waitSignal(
                 ncclCoopThread(), signal_idx, target, sizeof(*shadow_ptr) * 8,
-                cuda::memory_order_acquire, kNumTimeoutCycles);
+                musa::memory_order_acquire, kNumTimeoutCycles);
             if (result != ncclSuccess) {
-                const auto signal = gin.readSignal(signal_idx, sizeof(*shadow_ptr) * 8, cuda::memory_order_acquire);
+                const auto signal = gin.readSignal(signal_idx, sizeof(*shadow_ptr) * 8, musa::memory_order_acquire);
                 // This waiting thread owns the shadow entry; reload only for diagnostics
                 // to avoid keeping target live into the timeout path.
                 const uint64_t timeout_target = *static_cast<const volatile uint64_t*>(shadow_ptr);
@@ -194,6 +212,7 @@ struct NCCLGin {
                        rank_idx, signal_idx, signal, timeout_target);
                 ptx::trap();
             }
+#endif
         });
     }
 
@@ -205,11 +224,20 @@ struct NCCLGin {
              const int64_t& num_bytes, const int& dst_rank_idx, const int& extra_options = 0,
              const remote_action_t& remote_action = remote_action_t()) const {
         IS_TEAM_WORLD_RAIL({
+#if !USE_MUSA || (MCCL_VERSION_CODE >= MCCL_VERSION(2, 31, 0))
             gin.put(TEAM_WORLD_RAIL(), dst_rank_idx,
                     nccl_window, reinterpret_cast<int64_t>(recv_sym_ptr) - lsa_base_ptr,
                     send_window, reinterpret_cast<int64_t>(send_ptr) - reinterpret_cast<int64_t>(send_window_base_ptr),
                     num_bytes, remote_action, ncclGin_None(), ncclCoopThread(), ncclGin_None(),
-                    cuda::thread_scope_thread, cuda::thread_scope_device, ncclGinOptFlagsDefault | extra_options);
+                    musa::thread_scope_thread, musa::thread_scope_device,
+                    ncclGinOptFlagsDefault | extra_options);
+#else
+            gin.put(TEAM_WORLD_RAIL(), dst_rank_idx,
+                    nccl_window, reinterpret_cast<int64_t>(recv_sym_ptr) - lsa_base_ptr,
+                    send_window, reinterpret_cast<int64_t>(send_ptr) - reinterpret_cast<int64_t>(send_window_base_ptr),
+                    num_bytes, remote_action, ncclGin_None(), ncclCoopThread(), ncclGin_None(),
+                    musa::thread_scope_thread, musa::thread_scope_device);
+#endif
         });
     }
 
@@ -233,6 +261,7 @@ struct NCCLGin {
             ptx::st_relaxed_sys(dst_ptr, value);
         } else {
             EP_DEVICE_ASSERT((not std::is_same_v<team_t, ncclTeamTagLsa>));
+#if !USE_MUSA || (MCCL_VERSION_CODE >= MCCL_VERSION(2, 31, 0))
             gin.putValue(TEAM_WORLD_RAIL(),
                          dst_rank_idx,
                          nccl_window, reinterpret_cast<int64_t>(sym_ptr) - lsa_base_ptr,
@@ -240,9 +269,20 @@ struct NCCLGin {
                          ncclGin_None(),
                          ncclCoopThread(),
                          ncclGin_None(),
-                         cuda::thread_scope_thread,
-                         cuda::thread_scope_device,
+                         musa::thread_scope_thread,
+                         musa::thread_scope_device,
                          ncclGinOptFlagsDefault | extra_options);
+#else
+            gin.putValue(TEAM_WORLD_RAIL(),
+                         dst_rank_idx,
+                         nccl_window, reinterpret_cast<int64_t>(sym_ptr) - lsa_base_ptr,
+                         value,
+                         ncclGin_None(),
+                         ncclCoopThread(),
+                         ncclGin_None(),
+                         musa::thread_scope_thread,
+                         musa::thread_scope_device);
+#endif
         }
     }
 

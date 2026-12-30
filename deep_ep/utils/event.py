@@ -38,7 +38,7 @@ class EventOverlap:
 
     def current_stream_wait(self, release_handle: bool = False) -> Any:
         """
-        The current stream `torch.cuda.current_stream()` waits for the event to be finished.
+        The current stream `torch.musa.current_stream()` waits for the event to be finished.
 
         Returns:
             result: the return value of the registered hook, or `None` if no hook is registered.

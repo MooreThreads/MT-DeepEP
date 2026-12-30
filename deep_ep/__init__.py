@@ -1,9 +1,9 @@
-import filecmp
-import glob
 import os
+from pathlib import Path
+import warnings
 import torch
 
-from .utils.find_pkgs import find_nccl_root
+from .utils.find_pkgs import find_nccl_root, get_mccl_header_digest, get_nccl_lib_name
 
 # Set some default environment provided at setup
 try:
@@ -16,29 +16,50 @@ except ImportError:
     pass
 
 
-def check_nccl_so():
+def _find_loaded_mccl_libs() -> list[Path]:
+    loaded = set()
+    with open('/proc/self/maps') as maps:
+        for line in maps:
+            fields = line.rstrip().split(maxsplit=5)
+            if len(fields) != 6 or not fields[5].startswith('/'):
+                continue
+            path = Path(fields[5])
+            if path.name == 'libmccl.so' or path.name.startswith('libmccl.so.'):
+                loaded.add(path.resolve())
+    return sorted(loaded)
+
+
+def check_mccl_so(mccl_root: str) -> str:
     """
-    Verify that the NCCL library loaded at runtime matches the linked version.
-    Aborts if duplicate NCCL libraries are found or if versions mismatch.
+    Guard against multiple conflicting MCCL libraries in the same process and align
+    the JIT header root with the runtime-loaded libmccl.so when no explicit override is set.
     """
     if int(os.environ.get('EP_SUPPRESS_NCCL_CHECK', 0)):
-        return
+        return mccl_root
 
-    # PyTorch may load another NCCL library, which is different to the linked one
-    with open('/proc/self/maps', 'r') as f:
-        loaded_nccl_so = None
-        for so in [line.strip().split(' ')[-1] for line in f if 'libnccl' in line]:
-            loaded_nccl_so = so if loaded_nccl_so is None else loaded_nccl_so
-            assert so == loaded_nccl_so, f'Duplicate NCCL runtime found in the current system: {so} and {loaded_nccl_so}'
-    linked_nccl_so_candidates = sorted(glob.glob(f'{find_nccl_root()}/lib/libnccl.so*'))
-    assert linked_nccl_so_candidates, f'No libnccl.so found in {find_nccl_root()}/lib/'
-    linked_nccl_so = linked_nccl_so_candidates[0]
+    loaded = _find_loaded_mccl_libs()
+    if len(loaded) > 1:
+        raise RuntimeError(f'Duplicate MCCL runtimes loaded in current process: {loaded}')
+    if not loaded:
+        return mccl_root
 
-    # So checking binary-level equalness is necessary
-    # noinspection PyTypeChecker
-    assert filecmp.cmp(loaded_nccl_so, linked_nccl_so, shallow=False), \
-        (f'Invalid NCCL versions: {loaded_nccl_so} (loaded) v.s. {linked_nccl_so} (expected), '
-         f'please contact Chenggang or Shangyan to upgrade PyTorch NCCL version')
+    loaded_lib = loaded[0]
+    expected_lib = (Path(mccl_root) / 'lib' / get_nccl_lib_name(mccl_root)).resolve()
+    if os.path.samefile(loaded_lib, expected_lib):
+        return mccl_root
+
+    explicit_root = any(os.environ.get(name) for name in ('EP_NCCL_ROOT_DIR', 'MCCL_HOME', 'MCCL_DIR'))
+    inferred_root = loaded_lib.parent.parent
+    if not explicit_root and (inferred_root / 'include' / 'mccl_device').is_dir():
+        return str(inferred_root)
+
+    warnings.warn(
+        f'Loaded MCCL library ({loaded_lib}) differs from JIT header root ({mccl_root}); '
+        'set EP_NCCL_ROOT_DIR or MCCL_HOME if device headers do not match.',
+        RuntimeWarning,
+        stacklevel=2,
+    )
+    return mccl_root
 
 
 def init_jit():
@@ -47,12 +68,13 @@ def init_jit():
     """
     # noinspection PyUnresolvedReferences
     import deep_ep._C as _C
+    mccl_root = check_mccl_so(find_nccl_root())
+    header_digest = get_mccl_header_digest(mccl_root)
     library_root_path = os.path.dirname(os.path.abspath(__file__))
-    _C.init_jit(library_root_path, find_nccl_root())
+    _C.init_jit(library_root_path, mccl_root, header_digest)
 
 
 # Run initialization
-check_nccl_so()
 init_jit()
 
 
