@@ -43,12 +43,19 @@ inline void init_jit(const std::string& library_root_path, const std::string& nc
     });
 }
 
+inline void clear_jit() noexcept {
+    if (auto runtime = jit.try_get())
+        runtime->mem_cache.cache.clear();
+    jit.reset();
+}
+
 inline void register_apis(pybind11::module_& module) {
     deep_jit::register_python_api(module, jit);
     module.def("init_jit", &init_jit,
                pybind11::arg("library_root_path"),
                pybind11::arg("nccl_root_path"),
                pybind11::arg("mccl_identity") = "");
+    module.def("clear_jit", &clear_jit);
 }
 
 }  // namespace deep_ep

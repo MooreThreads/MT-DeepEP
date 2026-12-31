@@ -1,3 +1,4 @@
+import atexit
 import os
 from pathlib import Path
 import warnings
@@ -74,8 +75,25 @@ def init_jit():
     _C.init_jit(library_root_path, mccl_root, header_digest)
 
 
+def _clear_jit_on_exit(clear_jit):
+    try:
+        if hasattr(torch, 'musa') and torch.musa.is_initialized():
+            torch.musa.synchronize()
+    except Exception:
+        pass
+    try:
+        clear_jit()
+    except Exception:
+        pass
+
+
 # Run initialization
 init_jit()
+# Register before importing `.comm` so LIFO atexit destroys managed MCCL comms first,
+# then unloads cached MUlibrary handles while the MUSA driver/context are still valid.
+# noinspection PyUnresolvedReferences
+import deep_ep._C as _C
+atexit.register(_clear_jit_on_exit, _C.clear_jit)
 
 
 # Import APIs after initialization

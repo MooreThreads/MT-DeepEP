@@ -35,6 +35,14 @@ public:
         (void)operator->();
         return ptr;
     }
+
+    std::shared_ptr<T> try_get() const noexcept {
+        return ptr;
+    }
+
+    void reset() noexcept {
+        ptr.reset();
+    }
 };
 
 }  // namespace deep_jit
