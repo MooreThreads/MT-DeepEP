@@ -33,8 +33,9 @@ def enumerate_ep_modes(args: argparse.Namespace):
 def launch(buffer: deep_ep.EPBuffer, name: str,
            with_previous_event: int, async_with_compute_stream: int,
            defer_epilogue: int, params: dict):
+    params = dict(params)
     if with_previous_event:
-        params.update(previous_event=buffer.capture())
+        params['previous_event'] = buffer.capture()
     result = getattr(buffer, name)(defer_epilogue=defer_epilogue, **params)
     if defer_epilogue:
         return *result.current_stream_wait(), result
@@ -256,11 +257,14 @@ def test_dispatch_combine(buffer: deep_ep.EPBuffer, args: argparse.Namespace):
             # Another way to do this is, update the previous event
             torch.musa.synchronize()
 
+            def bench_launch(name: str, params: dict):
+                return launch(buffer, name, with_previous_event, async_with_compute_stream, 0, params)
+
             # Test dispatch performance
             num_bytes_per_dispatch_token = safe_div(count_bytes(recv_x, recv_topk_idx, recv_topk_weights), recv_topk_idx.size(0))
             num_scaleup_bytes = num_bytes_per_dispatch_token * num_scaleup_recv_tokens  # Received via scaleup
             num_scaleout_bytes = num_bytes_per_dispatch_token * num_scaleout_send_tokens    # Send via scaleout
-            t, copy_t = bench_kineto(lambda: buffer.dispatch(**dispatch_args),
+            t, copy_t = bench_kineto(lambda: bench_launch('dispatch', dispatch_args),
                                      kernel_names=('dispatch_impl', 'dispatch_copy_epilogue_impl'),
                                      barrier_comm_profiling=True, barrier=buffer.barrier, trace_path=get_trace_path('dispatch'))
             dist_print(f'   * EP: {buffer.rank_idx:3}/{buffer.num_ranks} | '
@@ -271,7 +275,7 @@ def test_dispatch_combine(buffer: deep_ep.EPBuffer, args: argparse.Namespace):
 
             # Test expanded dispatch performance
             num_bytes_per_dispatch_token_meta = safe_div(count_bytes(expanded_handle.recv_src_metadata), expanded_handle.recv_src_metadata.size(0))
-            t, copy_t = bench_kineto(lambda: buffer.dispatch(**expanded_dispatch_args),
+            t, copy_t = bench_kineto(lambda: bench_launch('dispatch', expanded_dispatch_args),
                                      kernel_names=('dispatch_impl', 'dispatch_copy_epilogue_impl'),
                                      barrier_comm_profiling=True, barrier=buffer.barrier, trace_path=get_trace_path('expanded_dispatch'))
             dist_print(f'   - EP: {buffer.rank_idx:3}/{buffer.num_ranks} | '
@@ -281,7 +285,7 @@ def test_dispatch_combine(buffer: deep_ep.EPBuffer, args: argparse.Namespace):
                     f'copy: {(num_recv_tokens * (num_bytes_per_dispatch_token_meta + num_bytes_per_dispatch_token) + num_expanded_tokens * num_bytes_per_dispatch_token) / copy_t / 1e9:.0f} GB/s, {copy_t * 1e6:.3f} us')
 
             # Test cached dispatch performance
-            t, copy_t = bench_kineto(lambda: buffer.dispatch(**cached_dispatch_args),
+            t, copy_t = bench_kineto(lambda: bench_launch('dispatch', cached_dispatch_args),
                                     kernel_names=('dispatch_impl', 'dispatch_copy_epilogue_impl'),
                                     barrier_comm_profiling=True, barrier=buffer.barrier, trace_path=get_trace_path('cached_dispatch'))
             dist_print(f'   # EP: {buffer.rank_idx:3}/{buffer.num_ranks} | '
@@ -334,7 +338,7 @@ def test_dispatch_combine(buffer: deep_ep.EPBuffer, args: argparse.Namespace):
                     # With `allow_multiple_reduction`, "combine" has exactly the same number of tokens as "dispatch"
                     num_scaleup_tokens = num_scaleup_recv_tokens
                     num_scaleout_tokens = num_scaleout_send_tokens
-                    if args.allow_hybrid_mode:
+                    if args.allow_hybrid_mode and num_scaleout_ranks > 1:
                         num_reduction_read_tokens = get_unique_and_valid_dst_count(topk_idx // num_experts_per_scaleout_rank)
                     else:
                         num_reduction_read_tokens = get_unique_and_valid_dst_count(topk_idx // num_experts_per_rank)
@@ -343,7 +347,7 @@ def test_dispatch_combine(buffer: deep_ep.EPBuffer, args: argparse.Namespace):
                 return num_scaleout_tokens * num_bytes_per_combine_token, num_scaleup_tokens * num_bytes_per_combine_token, num_reduction_read_tokens * num_bytes_per_combine_token
 
             num_scaleout_bytes, num_scaleup_bytes, num_reduction_read_bytes = get_combine_bytes(False)
-            t, copy_t = bench_kineto(lambda: buffer.combine(**combine_args),
+            t, copy_t = bench_kineto(lambda: bench_launch('combine', combine_args),
                                     kernel_names=('combine_impl', 'combine_reduce_epilogue_impl'),
                                     barrier_comm_profiling=True, barrier=buffer.barrier, trace_path=get_trace_path('combine'))
             dist_print(f'   @ EP: {buffer.rank_idx:3}/{buffer.num_ranks} | '
@@ -354,7 +358,7 @@ def test_dispatch_combine(buffer: deep_ep.EPBuffer, args: argparse.Namespace):
 
             # Test reduced combine performance
             num_scaleout_bytes, num_scaleup_bytes, num_reduction_read_bytes = get_combine_bytes(True)
-            t, copy_t = bench_kineto(lambda: buffer.combine(**reduced_combine_args),
+            t, copy_t = bench_kineto(lambda: bench_launch('combine', reduced_combine_args),
                                     kernel_names=('combine_impl', 'combine_reduce_epilogue_impl'),
                                     barrier_comm_profiling=True, barrier=buffer.barrier, trace_path=get_trace_path('reduced_combine'))
             dist_print(f'   + EP: {buffer.rank_idx:3}/{buffer.num_ranks} | '

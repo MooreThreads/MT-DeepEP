@@ -6,7 +6,8 @@ import re
 import subprocess
 import torch, torch_musa
 import torch.distributed as dist
-from typing import List, Tuple
+from pathlib import Path
+from typing import List, Optional, Tuple
 from packaging import version
 
 # noinspection PyUnresolvedReferences
@@ -209,15 +210,32 @@ def get_sm_write_gbs() -> float:
 @functools.lru_cache()
 def get_nvlink_gbs(factor: float = 0.9) -> float:
     """
-    Get the total NVLink bandwidth in GB/s, cached.
+    Get the total per-GPU NVLink/MTLink unidirectional bandwidth in GB/s, cached.
 
     Arguments:
         factor: the bandwidth efficiency factor.
 
     Returns:
-        gbs: the total NVLink bandwidth in GB/s (0 if detection fails).
+        gbs: the total per-GPU NVLink/MTLink bandwidth in GB/s (0 if detection fails).
     """
-    return 40
+    if hasattr(torch, 'musa') and torch.musa.is_available():
+        # On MTT GPUs, each MTLink lane delivers ~20 GB/s unidirectional (40 GB/s per MT2 peer).
+        # Query `mthreads-gmi topo -m` and sum all MT<n> lanes for the first visible GPU row so
+        # 2/4/8-GPU topologies scale accurately.
+        try:
+            result = subprocess.run(['mthreads-gmi', 'topo', '-m'],
+                                    capture_output=True, text=True, check=True)
+            for line in result.stdout.splitlines():
+                if re.match(r'^GPU\d+\s', line):
+                    lanes = sum(int(n) for n in re.findall(r'\bMT(\d+)\b', line))
+                    if lanes > 0:
+                        return lanes * 20.0 * factor
+                    break
+        except Exception:
+            pass
+        dev_name = torch.musa.get_device_name()
+        return (280.0 if 'S5000' in dev_name else 40.0) * factor
+
     # noinspection PyBroadException
     try:
         result = subprocess.run(['nvidia-smi', 'nvlink', '-s'],
@@ -261,27 +279,40 @@ def check_fast_rdma_atomic_support(nic_name: str = 'mlx5_0') -> bool:
 
 
 @functools.lru_cache()
-def get_rdma_gbs(nic_name: str = 'mlx5_0') -> float:
+def get_rdma_gbs(nic_name: Optional[str] = None) -> float:
     """
-    Get the RDMA bandwidth in GB/s, cached.
+    Get the RDMA bandwidth in GB/s from sysfs (`/sys/class/infiniband`), cached.
 
     Arguments:
-        nic_name: the NIC device name.
+        nic_name: optional preferred NIC device name. When omitted (or absent),
+            respects `MCCL_IB_HCA` / `NCCL_IB_HCA` and falls back to the fastest
+            Active RDMA port (or 40.0 GB/s if no Active RDMA port is found).
 
     Returns:
-        gbs: the RDMA bandwidth in GB/s (0 if detection fails).
+        gbs: the RDMA bandwidth in GB/s.
     """
-    return 40
-    # noinspection PyBroadException
-    try:
-        result = subprocess.run(['ibstat'], capture_output=True, text=True, check=True)
-        output = result.stdout
-
-        pattern = rf"CA '{nic_name}'.*?Port \d+:\s*.*?Rate:\s*(\d+)"
-        match = re.search(pattern, output, re.DOTALL)
-        assert match
-        rate = int(match.group(1))
-        return rate / 8
-    except Exception as e:
-        print(f'Failed to get RDMA connection speed: {e}')
-        return 0
+    ports = {}  # {ca_name: max_active_gbs}
+    for port_dir in Path('/sys/class/infiniband').glob('*/ports/*'):
+        try:
+            if 'ACTIVE' not in (port_dir / 'state').read_text().upper():
+                continue
+            m = re.search(r'([\d\.]+)', (port_dir / 'rate').read_text())
+            if m:
+                ca = port_dir.parent.parent.name
+                ports[ca] = max(ports.get(ca, 0.0), float(m.group(1)) / 8.0)
+        except OSError:
+            continue
+    if not ports:
+        return 40.0
+    if nic_name in ports:
+        return ports[nic_name]
+    hca_env = os.environ.get('MCCL_IB_HCA', '').strip() or os.environ.get('NCCL_IB_HCA', '').strip()
+    if hca_env:
+        neg, spec = hca_env.startswith('^'), hca_env.lstrip('^')
+        exact = spec.startswith('=')
+        pats = [x.strip().split(':')[0] for x in spec.lstrip('=').split(',') if x.strip()]
+        if pats:
+            sel = [bw for ca, bw in ports.items() if any(ca == p if exact else ca.startswith(p) for p in pats) != neg]
+            if sel:
+                return max(sel)
+    return max(ports.values())
