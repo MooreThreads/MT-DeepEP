@@ -858,8 +858,7 @@ class EPBuffer(BufferBase):
         nvlink_gbs = get_nvlink_gbs()
         num_sms = align(math.ceil(max(nvlink_gbs / get_sm_read_gbs(), nvlink_gbs / get_sm_write_gbs())), 2)
         if hasattr(torch, 'musa'):
-            # On MUSA `get_nvlink_gbs()` reports single-link bandwidth, whereas EPLB traffic
-            # fans out across `(num_nvlink_ranks - 1)` MTLink peers concurrently.
+            # Ensure enough SMs to saturate all `(num_nvlink_ranks - 1)` MTLink peers concurrently.
             num_device_sms = torch.musa.get_device_properties('musa').multi_processor_count
             musa_min_sms = min(32, align(max(8, 4 * max(1, self.num_nvlink_ranks - 1)), 2))
             num_sms = min(max(num_sms, musa_min_sms), num_device_sms // 2 * 2)
